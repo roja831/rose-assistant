@@ -1,0 +1,5 @@
+project-includes = ["rose_backend"]
+search-path = ["rose_backend"]
+python-interpreter-path = "rose_backend/.venv/Scripts/python.exe"
+site-package-path = ["rose_backend/.venv/Lib/site-packages"]
+infer-with-first-use = false

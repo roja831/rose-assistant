@@ -1,0 +1,19 @@
+{
+  "include": [
+    "rose_backend"
+  ],
+  "extraPaths": [
+    "rose_backend"
+  ],
+  "venvPath": "rose_backend",
+  "venv": ".venv",
+  "executionEnvironments": [
+    {
+      "root": "rose_backend",
+      "extraPaths": [
+        "rose_backend",
+        "."
+      ]
+    }
+  ]
+}

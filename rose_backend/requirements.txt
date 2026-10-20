@@ -1,0 +1,71 @@
+# ROSE Backend - FastAPI + Ollama + LangExtract-style Extraction
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+python-multipart==0.0.9
+python-jose[cryptography]==3.3.0
+# NOTE: passlib removed — auth.py uses stdlib PBKDF2-HMAC-SHA256 hashing
+sqlalchemy==2.0.35
+alembic==1.13.3
+aiosqlite==0.20.0
+greenlet==3.1.1
+
+# LLM (Ollama only; langchain stack removed — unused)
+ollama==0.3.3
+
+# LangExtract (structured extraction with Ollama support)
+langextract>=1.6.0
+
+# STT
+openai-whisper
+torch
+
+# TTS - Kokoro (natural voice, no API key)
+# Install separately: pip install kokoro-onnx soundfile
+
+# Audio processing
+pydub==0.25.1
+librosa==0.10.2
+soundfile==0.12.1
+
+# Document generation
+reportlab==4.2.5
+python-docx==1.1.2
+python-pptx==1.0.2
+pillow==10.4.0
+
+# Web search (grounded answers)
+duckduckgo-search==6.2.13
+wikipedia==1.4.0
+beautifulsoup4==4.12.3
+requests==2.32.3
+httpx==0.27.2
+
+# File parsing
+PyPDF2==3.0.1
+pdfminer.six==20231228
+python-magic==0.4.27
+
+# Scheduling (proactive reminders) — APScheduler, in-process
+apscheduler==3.10.4
+
+# WebSocket
+websockets==12.0
+
+# Location
+geopy==2.4.1
+
+# Utilities
+python-dotenv==1.0.1
+pydantic==2.9.2
+pydantic-settings==2.5.2
+pendulum==3.0.0
+loguru==0.7.2
+aiofiles==24.1.0
+numpy==1.26.4
+
+# Semantic memory / vector retrieval (OPTIONAL — ROSE works fully without it;
+# SQLite remains the authoritative store. Semantic search degrades to lexical
+# SQLite retrieval when chromadb is not installed.)
+chromadb>=1.0.0
+
+webrtcvad>=2.0.10

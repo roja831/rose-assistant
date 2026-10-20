@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Paths ROSE may expose through its FileProvider.
+
+  Only the voice-note cache directory is shared (ROSE speaks the user's message
+  into a .wav there and hands it to WhatsApp), so nothing else in the app's
+  private storage is ever reachable by another app.
+-->
+<paths>
+    <cache-path name="rose_voice" path="rose_voice/" />
+</paths>

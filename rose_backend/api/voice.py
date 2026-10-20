@@ -1,0 +1,1511 @@
+"""
+Voice Call Backend — Fast, context-aware, user-priority voice interactions.
+"""
+import uuid
+import os
+import asyncio
+
+_bg_tasks = set()
+def _fire_and_forget(coro):
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return task
+from datetime import datetime
+from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, desc
+from loguru import logger
+
+from models.database import get_db, User, Conversation, Message
+from api.auth import get_current_user
+from core.llm.provider_router import HybridLLMClient, route_stream as stream_chat
+from core.memory.memory_engine import build_system_prompt
+from core.memory.semantic_engine import (
+    extract_and_verify_memories,
+    extract_structured,
+    fetch_relevant_memories,
+    format_memory_block,
+)
+from core.memory.conversation_buffer import (
+    get_session,
+    append_turn,
+    get_history,
+    set_system_prompt,
+    get_system_prompt,
+    clear_session,
+)
+from core.stt.whisper_stt import transcribe_audio
+from core.tts.kokoro_tts import synthesize_speech
+from fastapi.responses import StreamingResponse
+import json as _json
+
+from core.extractor.unified_extractor import extract_and_classify_all
+from core.stt.vad_engine import vad_engine
+from core.memory.topic_merger import detect_and_merge
+import time
+
+router = APIRouter()
+_llm = HybridLLMClient()
+
+_ts = lambda: datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+class VoiceMessageRequest(BaseModel):
+    conversation_id: str
+    text: str
+
+
+class SaveCallRequest(BaseModel):
+    conversation_id: str
+    transcript: str
+
+
+class ProactiveContextRequest(BaseModel):
+    conversation_id: str
+
+
+class VoiceAudioTurnRequest(BaseModel):
+    """One full-duplex turn: base64 WAV audio instead of pre-transcribed text."""
+    conversation_id: str
+    audio: str  # base64-encoded WAV (16 kHz, mono, PCM16)
+    vision_frame: str | None = None  # Optional base64-encoded JPG from the camera
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+async def _get_recent_messages(db: AsyncSession, conversation_id: str, limit: int = 50) -> list[Message]:
+    """Fetch recent messages from a conversation."""
+    try:
+        result = await db.execute(
+            select(Message)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(desc(Message.created_at))
+            .limit(limit)
+        )
+        messages = result.scalars().all()
+        return list(reversed(messages))
+    except Exception:
+        return []
+
+
+def _build_history_context(messages: list[Message]) -> str:
+    """Build a context string from conversation history."""
+    if not messages:
+        return "\n\n(No previous conversation history)\n"
+
+    lines = ["\n\n━━━ CONVERSATION HISTORY (in this call and before) ━━━"]
+    for msg in messages:
+        role = "User" if msg.role == "user" else "Assistant"
+        content = msg.content[:500] + "..." if len(msg.content) > 500 else msg.content
+        lines.append(f"[{role}]: {content}")
+
+    return "\n".join(lines)
+
+
+# ─── STT / TTS ──────────────────────────────────────────────────────────────
+
+@router.post("/stt")
+async def speech_to_text(
+    request: Request,
+    user: User = Depends(get_current_user),
+):
+    """Convert audio to text using local Whisper.
+
+    Accepts either:
+    - JSON body with base64 encoded audio (key: 'audio')
+    - multipart file upload (key: 'audio')
+
+    Used both for chat voice-messages and for LIVE partial transcripts in the
+    voice-call screen (the call itself uses /stream-turn, which transcribes
+    server-side and streams the LLM reply in one request).
+    """
+    import base64
+    from fastapi import HTTPException
+
+    content_type = request.headers.get("content-type", "").lower()
+
+    try:
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            audio_file = form.get("audio")
+            if audio_file is None:
+                raise HTTPException(status_code=400, detail="No audio file provided")
+            audio_bytes = await audio_file.read()
+        elif "application/json" in content_type:
+            body = await request.json()
+            raw = body.get("audio")
+            if not raw:
+                raise HTTPException(status_code=400, detail="No audio data provided")
+            audio_bytes = base64.b64decode(raw)
+        else:
+            raise HTTPException(status_code=415, detail="Unsupported content type")
+
+        text = await transcribe_audio(audio_bytes)
+        return {"text": text}
+    except HTTPException:
+        raise
+    except Exception as e:
+        from loguru import logger
+        logger.error(f"STT error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/tts")
+async def text_to_speech(
+    data: dict,
+    user: User = Depends(get_current_user),
+):
+    """Convert text to natural speech using Kokoro TTS."""
+    text = data.get("text", "")
+    voice_id = data.get("voice_id", user.voice_id or "kokoro_en_us_1")
+    speed = data.get("speed", user.voice_speed or 1.0)
+
+    audio_path = await synthesize_speech(text, voice_id=voice_id, speed=speed)
+    filename = os.path.basename(audio_path)
+    return {"audio_url": f"/static/audio/{filename}"}
+
+
+# ─── Call Initiation ────────────────────────────────────────────────────────
+
+@router.post("/start-call")
+async def start_call_prep(
+    req: ProactiveContextRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Called when user CLICK the voice call button.
+    This starts AI thinking EARLY so the intro is ready when user expects it.
+    
+    Returns immediately - the actual intro generation happens async.
+    """
+    from loguru import logger
+    logger.info(f"[VOICE CALL] User {user.username} clicked call button - starting AI thinking")
+
+    # Fresh per-call context: drop any history/prompt cached from a previous call.
+    clear_session(req.conversation_id)
+
+    system_prompt = await build_system_prompt(user, db)
+    recent_messages = await _get_recent_messages(db, req.conversation_id, limit=50)
+    history_context = _build_history_context(recent_messages)
+    relevant_mems = await fetch_relevant_memories(db, user.id, None, limit=20)
+    mem_block = format_memory_block(relevant_mems)
+    user_name = user.user_nickname or user.full_name or "there"
+    ai_name = user.ai_name or "Rose"
+
+    prompt = f"""You are {ai_name}, preparing to start a voice call with {user_name}.
+
+Generate a warm, natural greeting (1-2 sentences) that:
+- Acknowledges the call naturally
+- Feels like talking to a friend who knows you
+- Does NOT list tasks, facts, or reminders unless explicitly discussed
+- Is personal and context-aware based on the history below
+
+Remember: You know {user_name} only through their past messages. Be warm but honest about what you know."""
+
+    guard = """
+CRITICAL RULES FOR CALL OPENING:
+- 1-2 warm sentences only. This is a greeting, not a status report.
+- Only mention things that appear in CONVERSATION HISTORY or MEMORIES below.
+- If nothing specific was discussed, just say a friendly hello.
+- NEVER invent tasks, appointments, birthdays, medications, or personal facts.
+- NEVER say "happy birthday" or acknowledge any birthday unless explicitly in the history.
+- Be conversational, not robotic."""
+
+    # Fire and forget - intro will be fetched separately via /call-intro
+    async def _prepare_intro():
+        try:
+            intro = await _llm.chat(
+                messages=[{"role": "user", "content": prompt}],
+                system=system_prompt + history_context + f"\n\nMEMORIES:\n{mem_block}\n" + guard,
+            )
+            logger.info(f"[VOICE CALL] Intro prepared: {intro[:80]}...")
+            # Store for retrieval
+            from models.database import AsyncSessionLocal
+            async with AsyncSessionLocal() as temp_db:
+                # Save intro as a temp message for context
+                pass
+        except Exception as e:
+            logger.error(f"[VOICE CALL] Intro prep failed: {e}")
+
+    _fire_and_forget(_prepare_intro())
+
+    return {"status": "thinking", "conversation_id": req.conversation_id}
+
+
+@router.get("/call-intro")
+async def get_call_intro(
+    conversation_id: str,
+    briefing: bool = False,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get the call intro. Called after /start-call to get the actual intro message.
+
+    When briefing=true (daily briefing call), ROSE opens with a task walkthrough
+    instead of a generic greeting, listing pending items by due date/time.
+    """
+    from loguru import logger
+
+    # Fresh per-call in-RAM context so the streaming turns below start clean.
+    clear_session(conversation_id)
+
+    system_prompt = await build_system_prompt(user, db)
+    recent_messages = await _get_recent_messages(db, conversation_id, limit=50)
+    history_context = _build_history_context(recent_messages)
+    relevant_mems = await fetch_relevant_memories(db, user.id, None, limit=20)
+    mem_block = format_memory_block(relevant_mems)
+    user_name = user.user_nickname or user.full_name or "there"
+    ai_name = user.ai_name or "Rose"
+
+    if briefing:
+        # Briefing mode: pull pending tasks sorted by due date and read them out
+        from sqlalchemy import select, asc
+        from models.database import Task, Reminder, Medication
+
+        # Collect all pending tasks due today or overdue
+        from datetime import datetime as _dt, timezone as _tz
+        now = _dt.now(_tz.utc)
+        tasks_res = await db.execute(
+            select(Task)
+            .where(Task.user_id == user.id, Task.status == "pending")
+            .order_by(asc(Task.due_date))
+            .limit(10)
+        )
+        pending_tasks = tasks_res.scalars().all()
+
+        # Also grab today's reminders
+        reminders_res = await db.execute(
+            select(Reminder)
+            .where(Reminder.user_id == user.id, Reminder.status == "active")
+            .order_by(asc(Reminder.remind_at))
+            .limit(5)
+        )
+        reminders = reminders_res.scalars().all()
+
+        task_lines = []
+        for t in pending_tasks:
+            due = ""
+            if t.due_date:
+                try:
+                    d = _dt.fromisoformat(str(t.due_date))
+                    due = f" — due {d.strftime('%a %b %d')}"
+                except Exception:
+                    due = ""
+            task_lines.append(f"- {t.title}{due}")
+
+        rem_lines = []
+        for r in reminders:
+            at = ""
+            if r.remind_at:
+                try:
+                    d = _dt.fromisoformat(str(r.remind_at))
+                    at = f" at {d.strftime('%I:%M %p')}"
+                except Exception:
+                    at = ""
+            rem_lines.append(f"- {r.title}{at}")
+
+        tasks_str = "\n".join(task_lines) if task_lines else "No pending tasks."
+        rems_str = "\n".join(rem_lines) if rem_lines else "No reminders."
+
+        briefing_prompt = (
+            f"You are {ai_name} calling {user_name} for their daily briefing.\n"
+            f"Here are their pending tasks:\n{tasks_str}\n\n"
+            f"And their active reminders:\n{rems_str}\n\n"
+            f"RULES:\n"
+            f"- Greet them warmly then read the tasks in order by due date.\n"
+            f"- Speak naturally, as if on a phone call. No markdown, no bullet points.\n"
+            f"- After reading tasks, ask: 'Is there anything you'd like to mark as done or remove?'\n"
+            f"- Keep the briefing under 4 sentences.\n"
+            f"- If there are no tasks say: 'You're all clear today! Anything new to add?'"
+        )
+        intro = await _llm.chat(
+            messages=[{"role": "user", "content": briefing_prompt}],
+            system=system_prompt,
+        )
+        logger.info(f"[VOICE CALL] Briefing intro: {intro[:100]}...")
+    else:
+        guard = """
+CRITICAL RULES:
+- 1-2 warm sentences only. No status reports.
+- Only mention things explicitly in CONVERSATION HISTORY or MEMORIES.
+- If nothing relevant, just say a friendly hello.
+- NEVER invent personal facts, birthdays, or appointments.
+- Be conversational, like talking to a friend."""
+
+        intro = await _llm.chat(
+            messages=[{
+                "role": "user",
+                "content": f"Say hello to {user_name}. Keep it brief, warm, and natural.",
+            }],
+            system=system_prompt + history_context + f"\n\nMEMORIES:\n{mem_block}\n" + guard,
+        )
+
+    logger.info(f"[VOICE CALL] Intro: {intro[:80]}...")
+    print(f"\n\033[92m[ROSE VOICE]: {intro}\033[0m\n")
+    return {"intro": intro}
+
+
+@router.post("/trigger-briefing-call")
+async def trigger_briefing_call(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Trigger an incoming briefing call to the user right now.
+    Called by the APScheduler daily job or by the user saying 'call me now'.
+
+    Pushes an `incoming_call` WebSocket event with briefing=True so the
+    Flutter app shows the ringing screen; when the user accepts, the voice
+    call opens in briefing mode.
+    """
+    from api.websocket import manager
+
+    logger.info(f"[BRIEFING CALL] Triggering briefing call for {user.username}")
+    await manager.broadcast(
+        {
+            "type": "incoming_call",
+            "title": "ROSE Daily Check-in",
+            "briefing": True,
+            "call_type": "check_in",
+            "channel": "call",
+            "auto_open_voice": False,  # Ring first, open call on accept
+        },
+        target_user_id=user.id,
+    )
+    return {"ok": True}
+
+
+# ─── In-memory conversation helpers (low-latency, no per-turn DB re-fetch) ────
+
+async def _bg_extract(text: str, user_id: str, message_id: str | None = None):
+    """Fire-and-forget learning (never blocks the reply).
+
+    Three independent background jobs (same as chat pipeline):
+      1. LangExtract orchestrator — same classification as text chat
+         (tasks/meds/expenses/reminders/facts/…)
+      2. Long-term memory (permanent facts + CREATE/UPDATE task resolution)
+      3. Multi-category module extraction (fallback/supplement)
+
+    All are non-fatal so a voice turn always completes normally.
+    """
+    from loguru import logger
+
+    # 1. Same orchestrator as chat — classification parity
+    try:
+        from app.intelligence.orchestrator import understand as _semantic_understand
+        from core.services.domain_services import process_actions
+        from models.database import AsyncSessionLocal
+
+        plans = await _semantic_understand(
+            user_id=user_id,
+            conversation_id="voice",
+            message=text,
+            db=None,  # orchestrator uses its own session if db=None
+        )
+        actions = []
+        for plan in plans or []:
+            if plan.get("status") != "READY":
+                continue
+            if plan.get("rose_intent") == "MODULE_ACTION" and plan.get("module"):
+                actions.append({
+                    "module": plan["module"],
+                    "action": plan.get("action", "create"),
+                    "entities": plan.get("entities", {}),
+                })
+        if actions:
+            async with AsyncSessionLocal() as _s:
+                result = await process_actions(actions, user_id, _s, raw_user_text=text)
+                await _s.commit()
+            if result.get("success"):
+                logger.info(
+                    f"[VOICE BG] orchestrator actions applied: "
+                    f"{[x.get('module') for x in result['success']]}"
+                )
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[VOICE BG] orchestrator extract skipped (non-fatal): {e}")
+
+    # 2. Long-term memory: facts and short-term cache
+    try:
+        from core.memory.memory_pipeline import process_memory
+        from models.database import AsyncSessionLocal
+        async with AsyncSessionLocal() as _s:
+            report = await process_memory(user_id, text, _s, source="voice_call")
+            await _s.commit()
+            if report.get("fact") or report.get("task"):
+                logger.info(f"[VOICE CALL] background memory: {report}")
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[VOICE CALL] memory pipeline skipped (non-fatal): {e}")
+
+    # 3. Unified module extractor (meds, bills, inventory, etc.)
+    try:
+        await extract_and_classify_all(text, user_id, source="voice_call", message_id=message_id)
+    except Exception as e:
+        logger.warning(f"[VOICE CALL] Background extract error: {e}")
+
+
+async def _seed_history_if_needed(db, conversation_id: str, limit: int = 20):
+    """Load recent DB messages into the in-RAM buffer once per call."""
+    if get_session(conversation_id).history:
+        return
+    try:
+        result = await db.execute(
+            select(Message)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(desc(Message.created_at))
+            .limit(limit)
+        )
+        for m in reversed(result.scalars().all()):
+            if m.role in ("user", "assistant"):
+                append_turn(conversation_id, m.role, m.content)
+    except Exception:
+        pass
+
+
+async def _voice_system_prompt(user, db, conversation_id: str, text: str) -> str:
+    """Build (and cache for the call) the voice-call system prompt.
+
+    Caching means we don't re-run the heavy memory/task DB queries on every
+    turn — only the first turn of the call pays that cost. Subsequent turns
+    read the prompt straight from RAM (avoids 1-3s of DB queries per turn).
+    """
+    cached = get_system_prompt(conversation_id)
+    if cached is not None:
+        # Fast path: already built — skip all DB/LLM calls for this turn
+        return cached
+
+    # Slow path (first turn only): build the full context
+    from core.context.live_context import get_live_weather, is_weather_question, live_context_block
+    from core.context.situational_awareness import situation_prompt_blocks
+    live_block = ""
+    if is_weather_question(text):
+        live_block = live_context_block(await get_live_weather(user.location))
+
+    awareness_block = await situation_prompt_blocks(user, db, text)
+
+    # Long-term memory (relevant facts + relevant active tasks) so a voice turn
+    # can answer "where is my office?" and use what the user told ROSE before.
+    from core.memory.quick_context import build_quick_context
+    quick_block = await build_quick_context(db, user.id, text)
+
+    system_prompt = await build_system_prompt(
+        user, db, extra_context=live_block, situation_block=awareness_block,
+        quick_memory_block=quick_block,
+    )
+    relevant_mems = await fetch_relevant_memories(db, user.id, text, limit=20)
+    mem_block = format_memory_block(relevant_mems)
+
+    system_instruction = system_prompt + (
+        f"\n\nMEMORIES:\n{mem_block}\n"
+        "\n━━━ VOICE CALL MODE ━━━\n"
+        "You are currently in a live, real-time voice call with the user. You can hear the user, and the user can hear you speak. Never claim you are just a text-based AI.\n"
+        "CRITICAL RULES — FOLLOW EXACTLY:\n"
+        "1. Speak in 1-2 SHORT sentences. No exceptions.\n"
+        "2. NEVER use markdown, bullet points, numbered lists, or headings.\n"
+        "3. Use only plain words and punctuation (periods, commas, question marks).\n"
+        "4. Write like natural spoken conversation, not an article.\n"
+        "5. End with a question to invite the next response, OR stop after one clear point.\n"
+        "6. NEVER invent facts, names, dates, tasks, or appointments.\n"
+        "   Only mention things from MEMORIES or conversation history.\n"
+        "7. If you don't know something, say so honestly.\n"
+        "8. If asked the date, day or time, read it from the CURRENT DATE & TIME section.\n"
+        "BAD example: 'Cloud computing offers several key benefits: cost efficiency, scalability, and flexibility.'\n"
+        "GOOD example: 'Cloud computing helps you save money and scale easily. What would you like to explore?'\n"
+    )
+    set_system_prompt(conversation_id, system_instruction)
+    return system_instruction
+
+
+def _format_voice_read_reply(success: dict) -> str:
+    """Natural, concise 1-2 sentence voice reply for a database read query."""
+    module = (success.get("module") or "").lower()
+    data = success.get("data")
+    if not isinstance(data, list) or not data:
+        if module == "medication":
+            return "You don't have any medications scheduled right now."
+        elif module == "task":
+            return "You have no pending tasks right now."
+        elif module == "bill":
+            return "You don't have any upcoming bills due."
+        elif module == "expense":
+            return "I couldn't find any recent expenses recorded."
+        elif module == "inventory":
+            return "Your shopping list has no items right now."
+        return success.get("message") or "You don't have any items recorded right now."
+
+    if module == "medication":
+        names = [it.get("name") for it in data if it.get("name")]
+        if not names:
+            return "You don't have any medications scheduled right now."
+        if len(names) == 1:
+            return f"You have one medication scheduled: {names[0]}."
+        elif len(names) == 2:
+            return f"You have two medications scheduled: {names[0]} and {names[1]}."
+        else:
+            return f"You have {len(names)} medications scheduled: {', '.join(names[:-1])}, and {names[-1]}."
+
+    elif module == "task":
+        titles = [it.get("title") or it.get("name") for it in data if it.get("title") or it.get("name")]
+        if not titles:
+            return "You have no pending tasks right now."
+        if len(titles) == 1:
+            return f"You have one pending task: {titles[0]}."
+        return f"You have {len(titles)} pending tasks: {', '.join(titles[:3])}{', and more' if len(titles) > 3 else ''}."
+
+    elif module == "bill":
+        names = [f"{it.get('name')}" for it in data if it.get("name")]
+        if not names:
+            return "You have no upcoming bills due."
+        return f"You have {len(names)} bills due: {', '.join(names[:3])}."
+
+    elif module == "inventory":
+        items = [it.get("name") for it in data if it.get("name")]
+        if not items:
+            return "Your shopping list is currently clear."
+        return f"Here are the items to buy: {', '.join(items[:5])}."
+
+    elif module == "calendar":
+        titles = [it.get("title") for it in data if it.get("title")]
+        if not titles:
+            return "You don't have any upcoming events on your calendar."
+        return f"You have {len(titles)} upcoming events: {', '.join(titles[:3])}."
+
+    return success.get("message") or f"Found {len(data)} items in your records."
+
+
+def _sse(payload: dict) -> str:
+    return f"data: {_json.dumps(payload)}\n\n"
+
+
+def _sse_headers() -> dict:
+    return {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+
+async def _stream_turn_events(
+    conversation_id: str,
+    text: str,
+    system_instruction: str,
+    history: list,
+):
+    """Stream one assistant turn as SSE `token` events + a final `done` event.
+
+    Stores the assistant reply in the in-RAM buffer so the next turn continues
+    naturally. The client may disconnect at any moment (barge-in); the
+    StreamingResponse will then close this generator and nothing is persisted
+    beyond the in-RAM buffer.
+    """
+    full: list[str] = []
+    async for delta in stream_chat(
+        history=history,
+        user_message=text,
+        is_voice=True,
+        system=system_instruction,
+    ):
+        full.append(delta)
+        yield _sse({"type": "token", "text": delta})
+
+    reply = "".join(full).strip()
+    if reply:
+        append_turn(conversation_id, "assistant", reply)
+        print(f"\n\033[92m[ROSE VOICE]: {reply}\033[0m\n")
+        yield _sse({"type": "done", "text": reply})
+
+
+@router.post("/stream-message")
+async def stream_message(
+    req: VoiceMessageRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Streaming voice reply (Server-Sent Events) — text input variant.
+
+    Streams LLM tokens as they are generated so the client can begin TTS as
+    soon as the first sentence is ready, instead of waiting for the full
+    response. Conversation history is kept in RAM for speed. If the client
+    disconnects (e.g. the user barges in), the generator is closed and we do
+    NOT store the partial answer.
+    """
+    from loguru import logger
+
+    logger.info(f"[VOICE CALL] USER (stream): {req.text}")
+    print(f"\n\033[96m[USER VOICE]: {req.text}\033[0m\n")
+
+    await _seed_history_if_needed(db, req.conversation_id)
+    system_instruction = await _voice_system_prompt(user, db, req.conversation_id, req.text)
+    history = get_history(req.conversation_id, limit=20)
+
+    _fire_and_forget(_bg_extract(req.text, user.id))
+    append_turn(req.conversation_id, "user", req.text)
+
+    return StreamingResponse(
+        _stream_turn_events(req.conversation_id, req.text, system_instruction, history),
+        media_type="text/event-stream",
+        headers=_sse_headers(),
+    )
+
+
+@router.post("/stream-turn")
+async def stream_voice_turn(
+    req: VoiceAudioTurnRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """FULL-DUPLEX voice turn — audio in, streamed reply out (SSE).
+
+    This is the single request the voice-call screen uses for one user turn:
+
+    1. Transcribe the uploaded WAV with Whisper (server-side).
+    2. Emit `stt` with the authoritative user transcript.
+    3. Stream the LLM reply as `token` events (client starts TTS on the first
+       sentence) and finish with a `done` event carrying the full reply.
+
+    One round-trip instead of two (STT then LLM) = the smallest possible
+    delay between the user stopping and ROSE starting to speak.
+
+    Events: {"type":"stt","text":…} → {"type":"token","text":…} → {"type":"done","text":…}
+    """
+    import base64
+
+    t0 = datetime.now()
+    logger.info(f"[{_ts()}] [VOICE] [stream-turn] START — conversation={req.conversation_id}, user={user.username}")
+
+    async def event_gen():
+        t_start = datetime.now()
+        text = ""
+        try:
+            audio_bytes = base64.b64decode(req.audio)
+            
+            # Trim silence using server-side VAD
+            audio_bytes = vad_engine.trim_silence(audio_bytes)
+            
+            logger.info(f"[{_ts()}] [VOICE] [stream-turn] STT: decoding {len(audio_bytes)} bytes...")
+            text = (await transcribe_audio(audio_bytes)).strip()
+            t_stt = datetime.now()
+            logger.info(f"[{_ts()}] [VOICE] [stream-turn] STT done ({(t_stt-t_start).total_seconds():.3f}s): \"{text}\"")
+        except Exception as e:
+            t_stt = datetime.now()
+            logger.warning(f"[{_ts()}] [VOICE] [stream-turn] STT failed after {(t_stt-t_start).total_seconds():.3f}s: {e}")
+
+        if not text:
+            yield _sse({
+                "type": "error",
+                "text": "I didn't quite catch that. Could you say it again?",
+            })
+            return
+
+        yield _sse({"type": "stt", "text": text})
+        
+        if req.vision_frame:
+            logger.info(f"[{_ts()}] [VOICE] [stream-turn] Processing vision frame locally with gemma3:4b...")
+            try:
+                from core.llm.llm_client import get_ollama_client
+                client = get_ollama_client()
+                vision_resp = await client.chat(
+                    model="gemma3:4b",
+                    messages=[{
+                        "role": "user",
+                        "content": "Briefly describe what you see in this image in one short sentence.",
+                        "images": [req.vision_frame]
+                    }]
+                )
+                desc = vision_resp.get("message", {}).get("content", "").strip()
+                if desc:
+                    text += f"\n\n[System Note: The user's live camera is currently pointing at: {desc}]"
+                    logger.info(f"[{_ts()}] [VOICE] [stream-turn] Vision description injected: {desc}")
+            except Exception as e:
+                logger.warning(f"[{_ts()}] [VOICE] [stream-turn] Vision processing failed: {e}")
+
+        logger.info(f"[{_ts()}] [VOICE] [stream-turn] USER TEXT: {text}")
+        logger.info(f"\n========================================\n[USER MESSAGE (VOICE stream-turn)]: {text}\n========================================\n")
+
+        # Apply topic merging for split utterances
+        session = get_session(req.conversation_id)
+        final_text, was_merged, new_topic, new_context = detect_and_merge(
+            text, 
+            session.pending_topic, 
+            session.pending_context, 
+            session.last_topic_timestamp
+        )
+        session.pending_topic = new_topic
+        session.pending_context = new_context
+        if new_topic:
+            session.last_topic_timestamp = time.time()
+            
+        if not final_text:
+            logger.info(f"[{_ts()}] [VOICE] [stream-turn] Incomplete utterance detected. Waiting for more.")
+            yield _sse({"type": "stt", "text": text + " ..."})
+            yield _sse({"type": "done", "text": ""})
+            return
+            
+        text = final_text
+        logger.info(f"\n========================================\n[USER MESSAGE (VOICE CALL)]: {text}\n========================================\n")
+
+        # ── Instant authoritative READ query (e.g. "what are my medications?") ──
+        from app.intelligence.orchestrator import detect_read_query, detect_write_command
+        from core.services.domain_services import process_actions
+        _read_plan = detect_read_query(text)
+        if _read_plan:
+            read_res = await process_actions([_read_plan], user.id, db, raw_user_text=text)
+            read_successes = read_res.get("success", [])
+            if read_successes:
+                voice_reply = _format_voice_read_reply(read_successes[0])
+                logger.info(f"\n========================================\n[AI RESPONSE (VOICE CALL)]: {voice_reply}\n========================================\n")
+                append_turn(req.conversation_id, "user", text)
+                append_turn(req.conversation_id, "assistant", voice_reply)
+                yield _sse({"type": "token", "text": voice_reply})
+                yield _sse({"type": "done", "text": voice_reply})
+                return
+
+        # ── Instant authoritative WRITE / DELETE command (e.g. "delete calcium tablet") ──
+        _write_plan = detect_write_command(text)
+        if _write_plan and isinstance(_write_plan, dict) and _write_plan.get("action") in {"delete", "mark_done", "complete", "mark_paid"}:
+            write_res = await process_actions([_write_plan], user.id, db, raw_user_text=text)
+            await db.commit()
+            set_system_prompt(req.conversation_id, None)
+            write_successes = write_res.get("success", [])
+            if write_successes:
+                voice_reply = write_successes[0].get("message") or "I've updated that for you."
+                logger.info(f"\n========================================\n[AI RESPONSE (VOICE CALL)]: {voice_reply}\n========================================\n")
+                append_turn(req.conversation_id, "user", text)
+                append_turn(req.conversation_id, "assistant", voice_reply)
+                yield _sse({"type": "token", "text": voice_reply})
+                yield _sse({"type": "done", "text": voice_reply})
+                return
+
+        await _seed_history_if_needed(db, req.conversation_id)
+        system_instruction = await _voice_system_prompt(user, db, req.conversation_id, text)
+        history = get_history(req.conversation_id, limit=20)
+
+        _fire_and_forget(_bg_extract(text, user.id))
+        append_turn(req.conversation_id, "user", text)
+
+        t_llm_start = datetime.now()
+        logger.info(f"[{_ts()}] [VOICE] [stream-turn] LLM streaming start...")
+
+        reply_parts = []
+        async for event in _stream_turn_events(
+            req.conversation_id, text, system_instruction, history
+        ):
+            yield event
+            if event.startswith("data: "):
+                import json
+                try:
+                    d = json.loads(event[6:])
+                    if d.get("type") == "token":
+                        reply_parts.append(d.get("text", ""))
+                except Exception:
+                    pass
+
+        t_done = datetime.now()
+        full_reply = "".join(reply_parts)
+        ai_name = user.ai_name or "Rose"
+        logger.info(f"[{_ts()}] [VOICE] [stream-turn] AI DONE ({(t_done-t_llm_start).total_seconds():.3f}s): {full_reply[:100]}")
+        logger.info(f"\n========================================\n[AI RESPONSE (VOICE stream-turn)]: {full_reply}\n========================================\n")
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers=_sse_headers(),
+    )
+
+
+@router.post("/message")
+async def voice_message(
+    req: VoiceMessageRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Non-streaming voice reply (kept for backwards compatibility).
+
+    Uses the same in-RAM history + cached system prompt as /stream-message so
+    it stays fast; the Flutter app now prefers /stream-message.
+    """
+    import json
+
+    logger.info(f"[{_ts()}] [VOICE] [message] USER ({user.username}): {req.text}")
+
+    # ── Instant authoritative READ query in voice message ──
+    from app.intelligence.orchestrator import detect_read_query, detect_write_command
+    from core.services.domain_services import process_actions
+    _read_plan = detect_read_query(req.text)
+    if _read_plan:
+        read_res = await process_actions([_read_plan], user.id, db, raw_user_text=req.text)
+        read_successes = read_res.get("success", [])
+        if read_successes:
+            voice_reply = _format_voice_read_reply(read_successes[0])
+            append_turn(req.conversation_id, "user", req.text)
+            append_turn(req.conversation_id, "assistant", voice_reply)
+            return {"response": voice_reply}
+
+    # ── Instant authoritative WRITE / DELETE command in voice message ──
+    _write_plan = detect_write_command(req.text)
+    if _write_plan and isinstance(_write_plan, dict) and _write_plan.get("action") in {"delete", "mark_done", "complete", "mark_paid"}:
+        write_res = await process_actions([_write_plan], user.id, db, raw_user_text=req.text)
+        await db.commit()
+        set_system_prompt(req.conversation_id, None)
+        write_successes = write_res.get("success", [])
+        if write_successes:
+            voice_reply = write_successes[0].get("message") or "I've updated that for you."
+            append_turn(req.conversation_id, "user", req.text)
+            append_turn(req.conversation_id, "assistant", voice_reply)
+            return {"response": voice_reply}
+
+    await _seed_history_if_needed(db, req.conversation_id)
+    system_instruction = await _voice_system_prompt(user, db, req.conversation_id, req.text)
+    history = get_history(req.conversation_id, limit=20)
+
+    async def _bg_extract_local():
+        from models.database import AsyncSessionLocal
+        async with AsyncSessionLocal() as bg_db:
+            try:
+                await extract_and_verify_memories(req.text, user.id, bg_db, source="call")
+                await bg_db.commit()
+            except Exception as e:
+                logger.warning(f"[{_ts()}] [VOICE] [message] Background extract error: {e}")
+
+    _fire_and_forget(_bg_extract_local())
+    append_turn(req.conversation_id, "user", req.text)
+    logger.info(f"\n========================================\n[USER MESSAGE (VOICE message)]: {req.text}\n========================================\n")
+
+    try:
+        parts = [
+            p
+            async for p in stream_chat(
+                history=history,
+                user_message=req.text,
+                is_voice=True,
+                system=system_instruction,
+            )
+        ]
+        raw_response = "".join(parts).strip()
+        logger.info(f"\n========================================\n[AI RESPONSE (VOICE)]: {raw_response}\n========================================\n")
+    except Exception as e:
+        logger.error(f"[{_ts()}] [VOICE] [message] LLM error: {e}")
+        raw_response = "I'm here. What can I help you with?"
+
+
+    # Check for device action JSON
+    try:
+        data = json.loads(raw_response.strip('` \n'))
+        if isinstance(data, dict) and "action" in data and "response" in data:
+            ai_name = user.ai_name or "Rose"
+            logger.info(f"[{_ts()}] [VOICE] [message] {ai_name} (Action): {data['response']}")
+            return data
+    except Exception:
+        pass
+
+    if raw_response:
+        append_turn(req.conversation_id, "assistant", raw_response)
+
+    ai_name = user.ai_name or "Rose"
+    logger.info(f"[{_ts()}] [VOICE] [message] {ai_name}: {raw_response[:100]}")
+    return {"response": raw_response}
+
+
+# ─── Proactive Speaking ─────────────────────────────────────────────────────
+
+@router.post("/proactive-speak")
+async def proactive_speak(
+    data: dict,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Called when user is silent for 2+ seconds during a voice call.
+    
+    AI should:
+    - Follow up on something the USER literally just said
+    - Mention tasks/reminders that are VERBATIM in the system sections
+    - If nothing relevant, give a warm acknowledgment
+    - NEVER invent information
+    """
+    from loguru import logger
+
+    recent_transcript = data.get("recent_transcript", "")
+    conversation_id = data.get("conversation_id", "")
+
+    logger.info(f"[VOICE CALL] Proactive speak triggered. Transcript: {recent_transcript[:100]}")
+
+    # During a live call ROSE should know what is actually pending, so a
+    # proactive remark ("you still have the report due today") is grounded.
+    from core.context.situational_awareness import situation_prompt_blocks
+    awareness_block = await situation_prompt_blocks(user, db, recent_transcript)
+    system_prompt = await build_system_prompt(
+        user, db, situation_block=awareness_block
+    )
+    recent_messages = await _get_recent_messages(db, conversation_id, limit=50)
+    history_context = _build_history_context(recent_messages)
+    relevant_mems = await fetch_relevant_memories(db, user.id, recent_transcript, limit=15)
+    mem_block = format_memory_block(relevant_mems)
+
+    # Get what user actually said
+    user_utterances = [m.content for m in recent_messages if m.role == "user"][-10:]
+    user_context = ""
+    if user_utterances:
+        user_context = "\n\nWhat the USER has literally said:\n" + "\n".join(f"- {u}" for u in user_utterances)
+
+    guard = """
+PROACTIVE SPEAK RULES (CRITICAL):
+1. If the user just said something, follow up on THAT specifically.
+2. Only mention tasks/meds that appear VERBATIM in ACTIVE TASKS or MEDICATIONS sections.
+3. If the user was making small talk, respond naturally.
+4. If nothing relevant to say, respond with: "I'm here when you're ready."
+5. NEVER invent names, dates, places, appointments, or personal facts.
+6. 1-2 short sentences. No lists, no markdown.
+7. NEVER mention birthdays, anniversaries, or events not explicitly shared.
+"""
+
+    message = await _llm.chat(
+        messages=[{
+            "role": "user",
+            "content": "The user has been silent for a moment. What would be natural to say?",
+        }],
+        system=system_prompt + f"\n\nMEMORIES:\n{mem_block}\n{history_context}{user_context}\n" + guard,
+    )
+
+    ai_name = user.ai_name or "Rose"
+    logger.info(f"[VOICE CALL] {ai_name} (proactive): {message}")
+    return {"message": message}
+
+
+# ─── Call End ──────────────────────────────────────────────────────────────
+
+@router.post("/save-call")
+async def save_call(
+    req: SaveCallRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Save call transcript and extract all information.
+    Called when the call ends.
+    """
+    from loguru import logger
+
+    logger.info(f"[VOICE CALL] Saving call transcript for {user.username}")
+
+    # Ensure the target conversation exists. Fallback ids ('main') resolve to
+    # the SAME per-user row the chat endpoint uses, so a voice transcript lands
+    # in the one default thread instead of creating a second "Main Chat" row
+    # (which is what made the app's chat name flip between the two).
+    from api.chat import resolve_conversation_for_user
+
+    conv = await resolve_conversation_for_user(
+        db, user, req.conversation_id, create_fallback=True
+    )
+    if conv is None:
+        logger.warning(
+            f"[VOICE CALL] conversation_id={req.conversation_id!r} not found — skipping transcript save"
+        )
+        return {"status": "skipped", "reason": "conversation not found"}
+    conv_id = conv.id
+
+    # Save transcript as assistant message
+    summary_msg = Message(
+        id=str(uuid.uuid4()),
+        conversation_id=conv_id,
+        role="assistant",
+        type="text",
+        content=f"📞 **Voice Call**\n\n{req.transcript}",
+    )
+    db.add(summary_msg)
+    await db.commit()
+
+    # Extract memories and structured data using unified pipeline
+    try:
+        logger.info("[VOICE CALL] Running unified extraction on full call transcript")
+        await extract_and_classify_all(req.transcript, user.id, source="voice_call", message_id=summary_msg.id)
+    except Exception as e:
+        logger.warning(f"[VOICE CALL] Call extraction error: {e}")
+
+    return {"ok": True}
+
+
+# ─── Busy Mode Call Summary ─────────────────────────────────────────────────
+
+class BusyCallSummaryRequest(BaseModel):
+    conversation_id: str
+    caller_number: str
+    activity: str = "busy"
+    auto_reply_used: str = ""
+
+
+@router.post("/busy-call-summary")
+async def save_busy_call_summary(
+    req: BusyCallSummaryRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Called by the Android app (RoseCallReceiver) after an auto-intercepted call ends.
+    Saves a summary chat message so the user can see what happened while they were busy.
+    """
+    from api.websocket import manager
+    from models.database import AsyncSessionLocal
+
+    logger.info(f"[BUSY MODE] Received call summary — caller={req.caller_number}, activity={req.activity}")
+
+    # Ensure the conversation exists AND resolve it to the per-user default row
+    # (create it when the app sent the 'main' fallback id).
+    from api.chat import resolve_conversation_for_user
+
+    conv = await resolve_conversation_for_user(
+        db, user, req.conversation_id, create_fallback=True
+    )
+    if conv is None:
+        return {"status": "skipped", "reason": "conversation not found"}
+    conv_id = conv.id
+
+    summary_text = (
+        f"📞 **Intercepted call while you were in your {req.activity}**\n\n"
+        f"• **Caller:** {req.caller_number}\n"
+        f"• **Auto-reply sent:** \"{req.auto_reply_used}\"\n\n"
+        f"The caller was informed you are busy. You can call them back when you're free."
+    )
+
+    msg = Message(
+        id=str(uuid.uuid4()),
+        conversation_id=conv_id,
+        role="assistant",
+        type="text",
+        content=summary_text,
+        created_at=datetime.utcnow(),
+    )
+    db.add(msg)
+    await db.commit()
+    logger.info(f"[BUSY MODE] Saved call summary message {msg.id}")
+
+    # Push the summary immediately over WebSocket so it appears in chat
+    try:
+        await manager.broadcast(
+            {
+                "type": "chat_message",
+                "message": {
+                    "id": msg.id,
+                    "role": "assistant",
+                    "content": summary_text,
+                    "type": "text",
+                    "created_at": msg.created_at.isoformat(),
+                },
+            },
+            target_user_id=user.id,
+        )
+    except Exception as e:
+        logger.warning(f"[BUSY MODE] WebSocket broadcast failed: {e}")
+
+    return {"ok": True, "message_id": msg.id}
+
+
+# ─── Checklist & Reminder Call Endpoints ─────────────────────────────────────
+
+@router.get("/call-checklist")
+async def get_call_checklist(
+    call_type: str = "check_in",
+    item_id: str | None = None,
+    title: str | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Returns items to show in the ChecklistCallScreen and an AI speech script.
+    - check_in:
+      * Daily summary of pending items
+      * Includes: Medications (today), Tasks (pending), Upcoming Bills (due within <= 7 days),
+        Birthday / Event reminders (within <= 2 days), Other active reminders.
+      * STRICT: Habits are NOT included in check_in calls!
+    - reminder:
+      * Reminders for the triggered item(s) (Medication, Task, Habit, Reminder, Bill, Calendar)
+      * Habits ARE included if user set a reminder for it.
+    """
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    from sqlalchemy import select, and_, or_
+    from models.database import (
+        Task, Medication, MedicationLog, Bill, CalendarEvent, Reminder, TimelineEvent
+    )
+
+    now = _dt.utcnow()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    items = []
+
+    if call_type == "check_in":
+        # 1. Medications: pending for today (not already logged as 'taken' today)
+        meds_stmt = select(Medication).where(
+            Medication.user_id == user.id,
+            Medication.notifications_enabled == True,
+        )
+        meds = (await db.execute(meds_stmt)).scalars().all()
+
+        log_stmt = select(MedicationLog.medication_id).where(
+            MedicationLog.user_id == user.id,
+            MedicationLog.status == "taken",
+            MedicationLog.taken_at >= today_start,
+        )
+        taken_med_ids = set((await db.execute(log_stmt)).scalars().all())
+
+        for m in meds:
+            if m.id not in taken_med_ids:
+                items.append({
+                    "id": m.id,
+                    "source": "medication",
+                    "category": "Medication",
+                    "title": m.name,
+                    "subtitle": f"{m.dosage} - scheduled at {m.time}",
+                    "completed": False,
+                })
+
+        # 2. Tasks: pending tasks
+        tasks_stmt = select(Task).where(
+            Task.user_id == user.id,
+            Task.status == "pending",
+        ).order_by(Task.deadline.asc().nulls_last())
+        tasks = (await db.execute(tasks_stmt)).scalars().all()
+
+        for t in tasks:
+            sub = f"Priority: {t.priority.capitalize()}"
+            if t.deadline:
+                sub += f" • Due {t.deadline.strftime('%b %d')}"
+            items.append({
+                "id": t.id,
+                "source": "task",
+                "category": "Task",
+                "title": t.title,
+                "subtitle": sub,
+                "completed": False,
+            })
+
+        # 3. Upcoming Bills: unpaid bills due within one week or below (<= 7 days) or overdue
+        bill_cutoff = now + _td(days=7)
+        bills_stmt = select(Bill).where(
+            Bill.user_id == user.id,
+            Bill.is_paid == False,
+            Bill.due_date <= bill_cutoff,
+        ).order_by(Bill.due_date.asc())
+        bills = (await db.execute(bills_stmt)).scalars().all()
+
+        for b in bills:
+            items.append({
+                "id": b.id,
+                "source": "bill",
+                "category": "Bill",
+                "title": b.name,
+                "subtitle": f"Due {b.due_date.strftime('%b %d')} - Rs. {b.amount:g}",
+                "completed": False,
+            })
+
+        # 4. Birthday / Event / Date Reminders: within two days (<= 2 days)
+        event_cutoff = now + _td(days=2)
+        events_stmt = select(CalendarEvent).where(
+            CalendarEvent.user_id == user.id,
+            CalendarEvent.status != "cancelled",
+            CalendarEvent.status != "completed",
+            CalendarEvent.date <= event_cutoff,
+        ).order_by(CalendarEvent.date.asc())
+        events = (await db.execute(events_stmt)).scalars().all()
+
+        for ev in events:
+            ev_type_lower = (ev.type or "").lower()
+            ev_title_lower = (ev.title or "").lower()
+            cat = "Birthday" if "birthday" in ev_type_lower or "birthday" in ev_title_lower else "Calendar"
+            items.append({
+                "id": ev.id,
+                "source": "calendar_event",
+                "category": cat,
+                "title": ev.title,
+                "subtitle": ev.date.strftime('%b %d at %I:%M %p') if ev.date else "Upcoming",
+                "completed": False,
+            })
+
+        # 5. Other Active Reminders (today or overdue)
+        rem_cutoff = now + _td(days=1)
+        rems_stmt = select(Reminder).where(
+            Reminder.user_id == user.id,
+            Reminder.status != "completed",
+            Reminder.time <= rem_cutoff,
+        ).order_by(Reminder.time.asc())
+        rems = (await db.execute(rems_stmt)).scalars().all()
+
+        for r in rems:
+            items.append({
+                "id": r.id,
+                "source": "reminder",
+                "category": "Reminder",
+                "title": r.title,
+                "subtitle": r.time.strftime('%I:%M %p') if r.time else "Reminder",
+                "completed": False,
+            })
+
+        # 6. NOTE: Habits are explicitly excluded from check-in calls per specification!
+
+        # Speech script generation for check_in
+        user_name = user.user_nickname or user.full_name or "there"
+        if not items:
+            speech_script = f"Hello {user_name}, this is your daily check-in call. You have no pending items right now. You are completely caught up!"
+        else:
+            med_names = [it['title'] for it in items if it['category'] == 'Medication']
+            task_names = [it['title'] for it in items if it['category'] == 'Task']
+            bill_names = [f"{it['title']} ({it['subtitle']})" for it in items if it['category'] == 'Bill']
+            bday_names = [it['title'] for it in items if it['category'] == 'Birthday']
+            other_names = [it['title'] for it in items if it['category'] in ('Calendar', 'Reminder')]
+
+            details = []
+            if med_names:
+                details.append(f"Medications to take: {', '.join(med_names)}.")
+            if task_names:
+                details.append(f"Pending tasks: {', '.join(task_names[:4])}.")
+            if bill_names:
+                details.append(f"Upcoming bills: {', '.join(bill_names)}.")
+            if bday_names:
+                details.append(f"Upcoming birthdays: {', '.join(bday_names)}.")
+            if other_names:
+                details.append(f"Reminders: {', '.join(other_names[:3])}.")
+
+            speech_script = (
+                f"Hello {user_name}, this is your daily check-in call. "
+                + " ".join(details)
+                + " You can tick off any items you have completed on your screen, and tap End Call when finished."
+            )
+
+    else:
+        # Reminder call: specific reminder window
+        if item_id:
+            # Check Medication
+            m = await db.get(Medication, item_id)
+            if m and m.user_id == user.id:
+                items.append({
+                    "id": m.id,
+                    "source": "medication",
+                    "category": "Medication",
+                    "title": m.name,
+                    "subtitle": f"{m.dosage} at {m.time}",
+                    "completed": False,
+                })
+            # Check Task
+            t = await db.get(Task, item_id)
+            if t and t.user_id == user.id:
+                items.append({
+                    "id": t.id,
+                    "source": "task",
+                    "category": "Task",
+                    "title": t.title,
+                    "subtitle": f"Priority: {t.priority.capitalize()}",
+                    "completed": t.status == "completed",
+                })
+            # Check Bill
+            b = await db.get(Bill, item_id)
+            if b and b.user_id == user.id:
+                items.append({
+                    "id": b.id,
+                    "source": "bill",
+                    "category": "Bill",
+                    "title": b.name,
+                    "subtitle": f"Due {b.due_date.strftime('%b %d')} - Rs. {b.amount:g}",
+                    "completed": b.is_paid,
+                })
+            # Check CalendarEvent
+            ev = await db.get(CalendarEvent, item_id)
+            if ev and ev.user_id == user.id:
+                cat = "Birthday" if "birthday" in (ev.type or "").lower() else "Calendar"
+                items.append({
+                    "id": ev.id,
+                    "source": "calendar_event",
+                    "category": cat,
+                    "title": ev.title,
+                    "subtitle": ev.date.strftime('%b %d at %I:%M %p') if ev.date else "Upcoming",
+                    "completed": False,
+                })
+            # Check Reminder
+            r = await db.get(Reminder, item_id)
+            if r and r.user_id == user.id:
+                items.append({
+                    "id": r.id,
+                    "source": "reminder",
+                    "category": "Reminder",
+                    "title": r.title,
+                    "subtitle": r.time.strftime('%I:%M %p') if r.time else "Reminder",
+                    "completed": r.status == "completed",
+                })
+            # Check TimelineEvent / Habit (Habits ARE allowed in reminder calls!)
+            te = await db.get(TimelineEvent, item_id)
+            if te and te.user_id == user.id:
+                cat = "Habit" if te.type == "routine" else "Timeline"
+                items.append({
+                    "id": te.id,
+                    "source": "timeline_event",
+                    "category": cat,
+                    "title": te.title,
+                    "subtitle": te.start_time.strftime('%I:%M %p') if te.start_time else "Scheduled",
+                    "completed": te.status == "completed",
+                })
+
+        # Also search for any active reminders in the current 30-min window
+        rem_win_start = now - _td(minutes=15)
+        rem_win_end = now + _td(minutes=30)
+        co_stmt = select(Reminder).where(
+            Reminder.user_id == user.id,
+            Reminder.status != "completed",
+            Reminder.time >= rem_win_start,
+            Reminder.time <= rem_win_end,
+        )
+        co_rems = (await db.execute(co_stmt)).scalars().all()
+        for cr in co_rems:
+            if not any(it['id'] == cr.id for it in items):
+                items.append({
+                    "id": cr.id,
+                    "source": "reminder",
+                    "category": "Reminder",
+                    "title": cr.title,
+                    "subtitle": cr.time.strftime('%I:%M %p'),
+                    "completed": False,
+                })
+
+        # If items still empty, add fallback item from title
+        if not items:
+            items.append({
+                "id": item_id or "reminder_alert",
+                "source": "reminder",
+                "category": "Reminder",
+                "title": title or "Upcoming Reminder",
+                "subtitle": "Tap checkbox to mark as completed",
+                "completed": False,
+            })
+
+        user_name = user.user_nickname or user.full_name or "there"
+        item_titles = [it['title'] for it in items]
+        speech_script = (
+            f"This is a reminder call for you, {user_name}. "
+            f"Upcoming: {', '.join(item_titles)}. "
+            "You can tick off the items on your screen as you complete them, and tap End Call when finished."
+        )
+
+    return {
+        "call_type": call_type,
+        "title": title or ("ROSE Daily Check-in" if call_type == "check_in" else "ROSE Reminder"),
+        "speech_script": speech_script,
+        "items": items,
+    }
+
+
+@router.post("/complete-item")
+async def complete_checklist_item(
+    payload: dict,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Mark an item as completed when ticked by the user during a check-in or reminder call.
+    Immediately updates the database, cancels future scheduled reminder jobs for this item,
+    and broadcasts updates so the frontend screens stay in sync.
+    """
+    item_id = payload.get("id")
+    source = payload.get("source")
+    if not item_id or not source:
+        raise HTTPException(status_code=400, detail="Missing id or source")
+
+    from core.scheduler.task_scheduler import scheduler
+    from api.websocket import broadcast_domain_change
+    from models.database import (
+        Task, Medication, MedicationLog, Bill, CalendarEvent, Reminder, TimelineEvent
+    )
+
+    if source == "task":
+        t = await db.get(Task, item_id)
+        if t and t.user_id == user.id:
+            t.status = "completed"
+            t.completed_at = datetime.utcnow()
+            scheduler.cancel_entity_jobs("task", item_id)
+            await db.commit()
+            await broadcast_domain_change(user.id, "tasks", "updated", item_id)
+            await broadcast_domain_change(user.id, "timeline", "updated", item_id)
+            return {"ok": True, "message": f"Task '{t.title}' marked as completed"}
+
+    elif source == "medication":
+        m = await db.get(Medication, item_id)
+        if m and m.user_id == user.id:
+            log = MedicationLog(
+                id=str(uuid.uuid4()),
+                medication_id=m.id,
+                user_id=user.id,
+                taken_at=datetime.utcnow(),
+                status="taken",
+            )
+            db.add(log)
+            await db.commit()
+            await broadcast_domain_change(user.id, "medications", "updated", item_id)
+            await broadcast_domain_change(user.id, "timeline", "updated", item_id)
+            return {"ok": True, "message": f"Medication '{m.name}' logged as taken"}
+
+    elif source == "bill":
+        b = await db.get(Bill, item_id)
+        if b and b.user_id == user.id:
+            b.is_paid = True
+            b.paid_at = datetime.utcnow()
+            scheduler.cancel_entity_jobs("bill", item_id)
+            await db.commit()
+            await broadcast_domain_change(user.id, "bills", "updated", item_id)
+            await broadcast_domain_change(user.id, "timeline", "updated", item_id)
+            return {"ok": True, "message": f"Bill '{b.name}' marked as paid"}
+
+    elif source == "reminder":
+        r = await db.get(Reminder, item_id)
+        if r and r.user_id == user.id:
+            r.status = "completed"
+            scheduler.cancel_entity_jobs("reminder", item_id)
+            await db.commit()
+            await broadcast_domain_change(user.id, "reminders", "updated", item_id)
+            await broadcast_domain_change(user.id, "timeline", "updated", item_id)
+            return {"ok": True, "message": f"Reminder '{r.title}' marked as completed"}
+
+    elif source in ("calendar_event", "birthday"):
+        c = await db.get(CalendarEvent, item_id)
+        if c and c.user_id == user.id:
+            c.status = "completed"
+            scheduler.cancel_entity_jobs("calendar_event", item_id)
+            await db.commit()
+            await broadcast_domain_change(user.id, "calendar", "updated", item_id)
+            await broadcast_domain_change(user.id, "timeline", "updated", item_id)
+            return {"ok": True, "message": f"Event '{c.title}' marked as completed"}
+
+    elif source in ("timeline_event", "routine"):
+        te = await db.get(TimelineEvent, item_id)
+        if te and te.user_id == user.id:
+            te.status = "completed"
+            scheduler.cancel_entity_jobs("timeline_event", item_id)
+            await db.commit()
+            await broadcast_domain_change(user.id, "timeline", "updated", item_id)
+            return {"ok": True, "message": f"Timeline event '{te.title}' marked as completed"}
+
+    return {"ok": False, "message": "Item not found or already completed"}
+
+
+@router.post("/trigger-reminder-call")
+async def trigger_reminder_call(
+    payload: dict,
+    user: User = Depends(get_current_user),
+):
+    """
+    Trigger an incoming reminder or briefing call to the user right now (test or immediate call).
+    """
+    from api.websocket import manager
+
+    call_type = payload.get("call_type", "reminder")
+    is_briefing = payload.get("briefing") is True or call_type == "check_in"
+    default_title = "ROSE Daily Briefing" if is_briefing else "ROSE Reminder Call"
+    title = payload.get("title") or default_title
+    item_id = payload.get("item_id")
+    await manager.broadcast(
+        {
+            "type": "incoming_call",
+            "title": title,
+            "briefing": is_briefing,
+            "call_type": call_type,
+            "channel": "call",
+            "item_id": item_id,
+            "auto_open_voice": False,
+        },
+        target_user_id=user.id,
+    )
+    return {"ok": True}
+

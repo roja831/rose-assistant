@@ -1,0 +1,81 @@
+# ─── Environment & Secrets ──────────────────────────────────
+.env
+*.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ─── Python ────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.coverage
+htmlcov/
+get-pip.py
+
+# ─── Databases & Storage ───────────────────────────────────
+*.db
+*.db-shm
+*.db-wal
+*.db.bak
+*.sqlite
+*.sqlite3
+chroma_data/
+chroma_data_v2/
+
+# ─── Logs & Dumps ──────────────────────────────────────────
+*.log
+scenario_log.txt
+/json
+rose_backend/json
+rose_backend/scratch/_all_out.txt
+rose_backend/scratch/_auth_out.txt
+rose_backend/scratch/chat_diff.txt
+
+# ─── Flutter & Dart ────────────────────────────────────────
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+/build/
+**/build/
+ephemeral/
+
+# ─── Android ───────────────────────────────────────────────
+**/android/.gradle/
+**/android/.kotlin/
+**/android/local.properties
+**/android/key.properties
+**/android/app/debug/
+**/android/app/profile/
+**/android/app/release/
+*.keystore
+*.jks
+
+# ─── iOS / macOS ───────────────────────────────────────────
+.DS_Store
+**/ios/Pods/
+**/ios/.symlinks/
+**/ios/Flutter/Flutter.framework
+**/ios/Flutter/Flutter.podspec
+**/ios/Flutter/Generated.xcconfig
+**/ios/Flutter/app.framework
+**/ios/.last_build_id
+
+# ─── IDEs & Editors ────────────────────────────────────────
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+.kilo/
+.qodo/
+.widget_preview/
