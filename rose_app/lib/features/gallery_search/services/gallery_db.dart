@@ -34,13 +34,75 @@ class GalleryDatabase {
 
   static Future<List<String>> searchPhotos(String query) async {
     final db = await database;
-    final searchTerm = '%${query.trim().toLowerCase()}%';
+    final trimmed = query.trim().toLowerCase();
 
-    // Search both image tags ("dog") and OCR document text ("Aadhaar")
+    if (trimmed.isEmpty) {
+      // Empty query -> Return ALL indexed photos ordered by latest
+      final List<Map<String, dynamic>> maps = await db.query(
+        'photos',
+        orderBy: 'path DESC',
+      );
+      return List.generate(maps.length, (i) => maps[i]['path'] as String);
+    }
+
+    // Split query into terms & strip common stopwords
+    final stopwords = {
+      'my',
+      'the',
+      'a',
+      'an',
+      'in',
+      'on',
+      'at',
+      'photo',
+      'photos',
+      'image',
+      'images',
+      'picture',
+      'pictures',
+      'show',
+      'find',
+      'search'
+    };
+    final terms = trimmed
+        .split(RegExp(r'\s+'))
+        .map((t) => t.replaceAll(RegExp(r'[^a-zA-Z0-9]'), ''))
+        .where((t) => t.length >= 2 && !stopwords.contains(t))
+        .toList();
+
+    if (terms.isEmpty) {
+      final searchTerm = '%$trimmed%';
+      final List<Map<String, dynamic>> maps = await db.query(
+        'photos',
+        where: 'labels LIKE ? OR ocrText LIKE ? OR path LIKE ?',
+        whereArgs: [searchTerm, searchTerm, searchTerm],
+        orderBy: 'path DESC',
+      );
+      return List.generate(maps.length, (i) => maps[i]['path'] as String);
+    }
+
+    final whereClauses = <String>[];
+    final whereArgs = <String>[];
+
+    for (final term in terms) {
+      final termPattern = '%$term%';
+      whereClauses.add('(labels LIKE ? OR ocrText LIKE ? OR path LIKE ?)');
+      whereArgs.addAll([termPattern, termPattern, termPattern]);
+
+      // Aadhaar spelling variations (aadhar <-> aadhaar)
+      if (term == 'aadhar' || term == 'aadhaar') {
+        whereClauses.add('(ocrText LIKE ? OR labels LIKE ?)');
+        whereArgs.addAll(['%aadhaar%', '%aadhaar%']);
+        whereClauses.add('(ocrText LIKE ? OR labels LIKE ?)');
+        whereArgs.addAll(['%aadhar%', '%aadhar%']);
+      }
+    }
+
     final List<Map<String, dynamic>> maps = await db.query(
       'photos',
-      where: 'labels LIKE ? OR ocrText LIKE ? OR path LIKE ?',
-      whereArgs: [searchTerm, searchTerm, searchTerm],
+      where: whereClauses.join(' OR '),
+      whereArgs: whereArgs,
+      orderBy: 'path DESC',
     );
 
     return List.generate(maps.length, (i) => maps[i]['path'] as String);
