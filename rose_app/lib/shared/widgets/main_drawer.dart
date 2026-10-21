@@ -153,12 +153,6 @@ class MainDrawer extends StatelessWidget {
                           ),
                           const SizedBox(height: 12),
                           _DrawerModuleCard(
-                            icon: Icons.shopping_bag_rounded,
-                            label: 'Shopping',
-                            color: AppColors.roseAmber,
-                            onTap: () { Navigator.pop(context); context.push('/shopping'); },
-                          ),
-                          _DrawerModuleCard(
                             icon: Icons.newspaper_rounded,
                             label: 'News',
                             color: const Color(0xFFFF9F43),

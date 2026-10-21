@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/widgets.dart' show WidgetsBinding, AppLifecycleState;
 import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter_callkit_incoming/entities/call_kit_params.dart';
 import 'package:flutter_callkit_incoming/entities/android_params.dart';
@@ -96,7 +97,10 @@ class EventBusService {
           final isBriefing = payload['briefing'] == true;
           final callType = (payload['call_type'] as String?) ??
               (isBriefing ? 'check_in' : 'reminder');
-          final itemId = payload['item_id'] as String?;
+          final itemId = (payload['item_id'] ??
+              payload['task_id'] ??
+              payload['med_id'] ??
+              payload['event_id']) as String?;
 
           if (autoOpen) {
             // "call me now": don't just ring — tell main.dart to OPEN the
@@ -106,6 +110,7 @@ class EventBusService {
               'briefing': isBriefing,
               'call_type': callType,
               'item_id': itemId,
+              'title': title,
             });
           } else if (channel == 'notification' || channel == 'text') {
             // Treat 'text' as a standard push notification
@@ -116,29 +121,52 @@ class EventBusService {
               payload: 'reminder',
             );
           } else if (channel == 'call') {
-            // Show the custom Flutter incoming call screen only
-            ProactiveEventBus.instance.emit({
-              'type': 'flutter_incoming_call',
-              'title': title,
-              'briefing': isBriefing,
-              'call_type': callType,
-              'item_id': itemId,
-            });
+            final isForeground =
+                WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+            if (isForeground) {
+              // App is open and in foreground: show clean Flutter in-app incoming call screen
+              ProactiveEventBus.instance.emit({
+                'type': 'flutter_incoming_call',
+                'title': title,
+                'briefing': isBriefing,
+                'call_type': callType,
+                'item_id': itemId,
+              });
+            } else {
+              // App is backgrounded or screen locked: trigger system CallKit incoming call
+              showIncomingCall(
+                title,
+                callType: callType,
+                isBriefing: isBriefing,
+                itemId: itemId,
+              );
+            }
           } else {
-            // 'both' or default: trigger push notification AND incoming call screen
+            // 'both' or default: trigger push notification
             NotificationService().showStandardNotification(
               DateTime.now().millisecond,
               'Reminder',
               title,
               payload: 'reminder',
             );
-            ProactiveEventBus.instance.emit({
-              'type': 'flutter_incoming_call',
-              'title': title,
-              'briefing': isBriefing,
-              'call_type': callType,
-              'item_id': itemId,
-            });
+            final isForeground =
+                WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+            if (isForeground) {
+              ProactiveEventBus.instance.emit({
+                'type': 'flutter_incoming_call',
+                'title': title,
+                'briefing': isBriefing,
+                'call_type': callType,
+                'item_id': itemId,
+              });
+            } else {
+              showIncomingCall(
+                title,
+                callType: callType,
+                isBriefing: isBriefing,
+                itemId: itemId,
+              );
+            }
           }
         } else if (data['type'] == 'extraction_complete') {
           // Emit the top-level intent (if present)
@@ -249,12 +277,18 @@ class EventBusService {
     return v;
   }
 
-  Future<void> showIncomingCall(String title) async {
+  Future<void> showIncomingCall(
+    String title, {
+    String callType = 'reminder',
+    bool isBriefing = false,
+    String? itemId,
+  }) async {
+    _pendingCallIsBriefing = isBriefing;
     final params = CallKitParams(
       id: const Uuid().v4(),
-      nameCaller: 'ROSE AI',
+      nameCaller: isBriefing ? 'ROSE Daily Check-in' : 'ROSE AI',
       appName: 'ROSE',
-      avatar: 'https://i.pravatar.cc/100', // Optional AI Avatar
+      avatar: 'assets/images/logo.png', // App logo for incoming notification
       handle: title,
       type: 0,
       missedCallNotification: const NotificationParams(
@@ -263,7 +297,12 @@ class EventBusService {
         subtitle: 'Missed reminder',
         callbackText: 'Call back',
       ),
-      extra: <String, dynamic>{'title': title},
+      extra: <String, dynamic>{
+        'title': title,
+        'call_type': callType,
+        'briefing': isBriefing,
+        'item_id': itemId,
+      },
       android: const AndroidParams(
         isCustomNotification: true,
         isShowLogo: false,

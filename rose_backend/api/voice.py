@@ -271,8 +271,8 @@ async def get_call_intro(
         now = _dt.now(_tz.utc)
         tasks_res = await db.execute(
             select(Task)
-            .where(Task.user_id == user.id, Task.status == "pending")
-            .order_by(asc(Task.due_date))
+            .where(Task.user_id == user.id, Task.status != "completed")
+            .order_by(asc(Task.deadline))
             .limit(10)
         )
         pending_tasks = tasks_res.scalars().all()
@@ -280,8 +280,8 @@ async def get_call_intro(
         # Also grab today's reminders
         reminders_res = await db.execute(
             select(Reminder)
-            .where(Reminder.user_id == user.id, Reminder.status == "active")
-            .order_by(asc(Reminder.remind_at))
+            .where(Reminder.user_id == user.id, Reminder.status != "completed")
+            .order_by(asc(Reminder.time))
             .limit(5)
         )
         reminders = reminders_res.scalars().all()
@@ -289,10 +289,9 @@ async def get_call_intro(
         task_lines = []
         for t in pending_tasks:
             due = ""
-            if t.due_date:
+            if t.deadline:
                 try:
-                    d = _dt.fromisoformat(str(t.due_date))
-                    due = f" — due {d.strftime('%a %b %d')}"
+                    due = f" — due {t.deadline.strftime('%a %b %d')}"
                 except Exception:
                     due = ""
             task_lines.append(f"- {t.title}{due}")
@@ -300,10 +299,9 @@ async def get_call_intro(
         rem_lines = []
         for r in reminders:
             at = ""
-            if r.remind_at:
+            if r.time:
                 try:
-                    d = _dt.fromisoformat(str(r.remind_at))
-                    at = f" at {d.strftime('%I:%M %p')}"
+                    at = f" at {r.time.strftime('%I:%M %p')}"
                 except Exception:
                     at = ""
             rem_lines.append(f"- {r.title}{at}")
@@ -1156,10 +1154,10 @@ async def get_call_checklist(
                     "completed": False,
                 })
 
-        # 2. Tasks: pending tasks
+        # 2. Tasks: non-completed tasks
         tasks_stmt = select(Task).where(
             Task.user_id == user.id,
-            Task.status == "pending",
+            Task.status != "completed",
         ).order_by(Task.deadline.asc().nulls_last())
         tasks = (await db.execute(tasks_stmt)).scalars().all()
 
@@ -1340,9 +1338,11 @@ async def get_call_checklist(
                     "completed": te.status == "completed",
                 })
 
-        # Also search for any active reminders in the current 30-min window
+        # Also search for any active items (reminders, tasks, medications) in the surrounding time window (+/- 30 mins)
         rem_win_start = now - _td(minutes=15)
-        rem_win_end = now + _td(minutes=30)
+        rem_win_end = now + _td(minutes=45)
+
+        # 1. Other reminders in this window
         co_stmt = select(Reminder).where(
             Reminder.user_id == user.id,
             Reminder.status != "completed",
@@ -1357,9 +1357,56 @@ async def get_call_checklist(
                     "source": "reminder",
                     "category": "Reminder",
                     "title": cr.title,
-                    "subtitle": cr.time.strftime('%I:%M %p'),
-                    "completed": False,
+                    "subtitle": cr.time.strftime('%I:%M %p') if cr.time else "Reminder",
+                    "completed": cr.status == "completed",
                 })
+
+        # 2. Tasks with deadline in this window
+        co_tasks_stmt = select(Task).where(
+            Task.user_id == user.id,
+            Task.status != "completed",
+            Task.deadline.is_not(None),
+            Task.deadline >= rem_win_start,
+            Task.deadline <= rem_win_end,
+        )
+        co_tasks = (await db.execute(co_tasks_stmt)).scalars().all()
+        for ct in co_tasks:
+            if not any(it['id'] == ct.id for it in items):
+                items.append({
+                    "id": ct.id,
+                    "source": "task",
+                    "category": "Task",
+                    "title": ct.title,
+                    "subtitle": f"Priority: {ct.priority.capitalize()} • Due {ct.deadline.strftime('%I:%M %p') if ct.deadline else ''}",
+                    "completed": ct.status == "completed",
+                })
+
+        # 3. Medications scheduled around current window
+        meds_stmt = select(Medication).where(
+            Medication.user_id == user.id,
+            Medication.notifications_enabled == True,
+        )
+        all_meds = (await db.execute(meds_stmt)).scalars().all()
+        for m in all_meds:
+            if any(it['id'] == m.id for it in items):
+                continue
+            if m.time:
+                try:
+                    parts = m.time.split(":")
+                    m_hour = int(parts[0])
+                    m_min = int(parts[1]) if len(parts) > 1 else 0
+                    m_dt = now.replace(hour=m_hour, minute=m_min, second=0, microsecond=0)
+                    if rem_win_start <= m_dt <= rem_win_end:
+                        items.append({
+                            "id": m.id,
+                            "source": "medication",
+                            "category": "Medication",
+                            "title": m.name,
+                            "subtitle": f"{m.dosage} - scheduled at {m.time}",
+                            "completed": False,
+                        })
+                except Exception:
+                    pass
 
         # If items still empty, add fallback item from title
         if not items:
@@ -1372,13 +1419,25 @@ async def get_call_checklist(
                 "completed": False,
             })
 
+        import re
+
+        def _clean_for_speech(t: str) -> str:
+            t = re.sub(r"\s*\((?:in\s+)?\d+m\)$", "", t, flags=re.IGNORECASE)
+            t = re.sub(r"\s*\(now\)$", "", t, flags=re.IGNORECASE)
+            return t.strip()
+
         user_name = user.user_nickname or user.full_name or "there"
-        item_titles = [it['title'] for it in items]
-        speech_script = (
-            f"This is a reminder call for you, {user_name}. "
-            f"Upcoming: {', '.join(item_titles)}. "
-            "You can tick off the items on your screen as you complete them, and tap End Call when finished."
-        )
+        clean_titles = [_clean_for_speech(it['title']) for it in items]
+
+        if len(items) == 1:
+            speech_script = (
+                f"Hello {user_name}, this call is to remind you to {clean_titles[0]}."
+            )
+        else:
+            speech_script = (
+                f"Hello {user_name}, this call is to remind you of your upcoming items: {', '.join(clean_titles)}. "
+                "You can check off completed items on your screen, and tap End Call when finished."
+            )
 
     return {
         "call_type": call_type,

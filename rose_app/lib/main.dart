@@ -94,13 +94,30 @@ class _RoseAppState extends ConsumerState<RoseApp> {
     // on-device monitor can actually run.
     ProactiveEventBus.instance.stream.listen((event) {
       if (event['type'] == 'voice_call_request') {
-        // "call me now" or briefing call accepted → open the voice-call screen.
+        // "call me now" or briefing/reminder call accepted → open the appropriate call screen.
         ref.read(wakeWordAllowedProvider.notifier).state = false;
         final isBriefing = event['briefing'] == true;
-        ref.read(appRouterProvider).push(
-          '/call/main',
-          extra: isBriefing ? {'briefing': true} : null,
-        );
+        final callType = (event['call_type'] as String?) ??
+            (isBriefing ? 'check_in' : 'reminder');
+        final title = (event['title'] as String?) ??
+            (isBriefing ? 'ROSE Daily Check-in' : 'ROSE Reminder');
+        final itemId = event['item_id'] as String?;
+
+        if (callType == 'voice_call') {
+          ref.read(appRouterProvider).push(
+            '/call/main',
+            extra: isBriefing ? {'briefing': true} : null,
+          );
+        } else {
+          ref.read(appRouterProvider).push(
+            '/call/checklist',
+            extra: {
+              'call_type': callType,
+              'title': title,
+              'item_id': itemId,
+            },
+          );
+        }
       } else if (event['type'] == 'flutter_incoming_call') {
         ref.read(wakeWordAllowedProvider.notifier).state = false;
         ref.read(appRouterProvider).push(
@@ -439,14 +456,32 @@ class _RoseAppState extends ConsumerState<RoseApp> {
     FlutterCallkitIncoming.onEvent.listen((CallEvent? event) {
       if (event is CallEventActionCallAccept) {
         // The user answered the background ringing call!
-        // Check if this was a briefing call and pass the flag along.
-        final isBriefing = EventBusService.pendingCallIsBriefing;
+        final extra = event.callKitParams.extra;
+        final isBriefing = extra?['briefing'] == true || EventBusService.pendingCallIsBriefing;
+        final callType = (extra?['call_type'] as String?) ??
+            (isBriefing ? 'check_in' : 'reminder');
+        final title = (extra?['title'] as String?) ??
+            (isBriefing ? 'ROSE Daily Check-in' : 'ROSE Reminder');
+        final itemId = extra?['item_id'] as String?;
+
         ref.read(wakeWordAllowedProvider.notifier).state = false;
         final router = ref.read(appRouterProvider);
-        router.push(
-          '/call/main',
-          extra: isBriefing ? {'briefing': true} : null,
-        );
+
+        if (callType == 'voice_call') {
+          router.push(
+            '/call/main',
+            extra: isBriefing ? {'briefing': true} : null,
+          );
+        } else {
+          router.push(
+            '/call/checklist',
+            extra: {
+              'call_type': callType,
+              'title': title,
+              'item_id': itemId,
+            },
+          );
+        }
       } else if (event is CallEventActionCallDecline) {
         // User declined — nothing to do
       }

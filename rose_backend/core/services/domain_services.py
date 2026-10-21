@@ -792,11 +792,12 @@ async def _process_task(action: str, entities: dict, user_id: str, db: AsyncSess
                 
         if "status" in entities: task.status = entities["status"]
         if "priority" in entities: task.priority = entities["priority"]
-        if "new_title" in entities: task.title = entities["new_title"].title()
-        elif "name" in entities and entities["name"] and entities["name"].lower() not in ("module", "that", "it", "this"):
-            task.title = entities["name"].title()
+        if "new_title" in entities and entities["new_title"]:
+            task.title = str(entities["new_title"]).strip()
+        elif "new_name" in entities and entities["new_name"]:
+            task.title = str(entities["new_name"]).strip()
 
-        if not any(key in entities for key in ("date", "due_date", "time", "status", "priority", "new_title", "name", "reminder_minutes")):
+        if not any(key in entities for key in ("date", "due_date", "time", "status", "priority", "new_title", "new_name", "name", "reminder_minutes")):
             return {"status": "error", "message": "I couldn't find a task change to apply."}
         
         return {"status": "success", "message": f"Updated task '{task.title}'", "data": {"title": task.title, "deadline": task.deadline.isoformat() if task.deadline else None, "status": task.status}}
@@ -1466,8 +1467,6 @@ async def _process_reminder(action: str, entities: dict, user_id: str, db: Async
         
     title = str(entities.get("title") or entities.get("name") or "").strip()
     title = re.sub(r"\b(?:am|pm|a\.m\.?|p\.m\.?)\b", "", title, flags=re.IGNORECASE).strip(" ,.-")
-    if title:
-        title = title.title()
     if title.lower() in {"module", "that", "it", "this", "reminder", "new reminder"}:
         title = ""
     
@@ -1526,6 +1525,8 @@ async def _process_reminder(action: str, entities: dict, user_id: str, db: Async
         final_chan = explicit_chan or user_def_chan
         call_rem = final_chan in ("call", "both")
             
+        rem_mins = int(entities.get("reminder_minutes") if entities.get("reminder_minutes") is not None else 5)
+
         if action == "create":
             reminder = Reminder(
                 id=str(uuid.uuid4()),
@@ -1536,7 +1537,7 @@ async def _process_reminder(action: str, entities: dict, user_id: str, db: Async
                 reminders_enabled=True,
                 call_reminders=call_rem,
                 reminder_channel=final_chan,
-                reminder_minutes=0,
+                reminder_minutes=rem_mins,
                 status="scheduled"
             )
             db.add(reminder)
@@ -1555,7 +1556,7 @@ async def _process_reminder(action: str, entities: dict, user_id: str, db: Async
                     user_id=user_id,
                     reminders_enabled=True,
                     call_reminders=call_rem,
-                    reminder_minutes=0,
+                    reminder_minutes=rem_mins,
                     reminder_channel=final_chan,
                 )
             except Exception as e:

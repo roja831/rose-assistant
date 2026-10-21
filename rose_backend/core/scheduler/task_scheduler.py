@@ -265,24 +265,49 @@ class TaskScheduler:
         if not reminders_enabled or channel == "none":
             return
 
-        # Schedule the exact user-specified reminder before the event (e.g. 5m, 10m before)
-        tt = trigger_time - timedelta(minutes=reminder_minutes)
-        if module == "reminder" and tt.tzinfo is None:
-            # Reminder.time is stored in UTC in SQLite. Ensure it has UTC tzinfo
-            # so schedule_call doesn't apply a second local-to-UTC conversion.
-            tt = tt.replace(tzinfo=timezone.utc)
+        # Normalize trigger_time to UTC
+        if trigger_time.tzinfo is None:
+            if module == "reminder":
+                event_utc = trigger_time.replace(tzinfo=timezone.utc)
+            else:
+                local_tz = datetime.now().astimezone().tzinfo
+                event_utc = trigger_time.replace(tzinfo=local_tz).astimezone(timezone.utc)
+        else:
+            event_utc = trigger_time.astimezone(timezone.utc)
 
-        job_id = f"{module}_{item_id}_{reminder_minutes}"
-        payload = {
+        now_utc = datetime.now(timezone.utc)
+        if event_utc <= now_utc:
+            logger.info(f"Skipping reminder {module}_{item_id}: event time {event_utc} is already in the past")
+            return
+
+        # 1. Schedule lead-time reminder if specified and still in the future
+        if reminder_minutes > 0:
+            tt_lead = event_utc - timedelta(minutes=reminder_minutes)
+            if tt_lead > now_utc:
+                lead_job_id = f"{module}_{item_id}_{reminder_minutes}"
+                lead_payload = {
+                    "type": f"{module}_reminder",
+                    "item_id": item_id,
+                    "title": f"{title} (in {reminder_minutes}m)" if reminder_minutes > 1 else title,
+                    "minutes_before": reminder_minutes,
+                    "user_id": user_id,
+                    "channel": channel,
+                    "call_type": "reminder",
+                }
+                self.schedule_call(lead_job_id, tt_lead, lead_payload)
+
+        # 2. Always schedule the on-time reminder at the exact event time
+        on_time_job_id = f"{module}_{item_id}_0"
+        on_time_payload = {
             "type": f"{module}_reminder",
             "item_id": item_id,
             "title": title,
-            "minutes_before": reminder_minutes,
+            "minutes_before": 0,
             "user_id": user_id,
             "channel": channel,
             "call_type": "reminder",
         }
-        self.schedule_call(job_id, tt, payload)
+        self.schedule_call(on_time_job_id, event_utc, on_time_payload)
 
     def schedule_bill_reminders(
         self,

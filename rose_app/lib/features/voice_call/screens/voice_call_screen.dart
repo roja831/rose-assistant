@@ -29,6 +29,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
+import 'dart:ui';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -36,13 +37,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:go_router/go_router.dart';
+import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:record/record.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/network/api_service.dart';
 import '../../../core/services/voice_call_service.dart';
-import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/debug_logger.dart';
 import '../../../shared/providers/wake_word_provider.dart';
 import '../../../shared/widgets/glass_widgets.dart';
@@ -233,6 +234,13 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
   @override
   void dispose() {
     _openScreens = _openScreens > 0 ? _openScreens - 1 : 0;
+    _callEnded = true;
+    _ttsQueue.clear();
+    _currentTtsSentence = '';
+    _unspokenBuffer = '';
+    try {
+      _tts.stop();
+    } catch (_) {}
     _endCall();
     _orb.dispose();
     _transcriptScroll.dispose();
@@ -1009,6 +1017,7 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
   }
 
   void _enqueueTts(String sentence) {
+    if (_callEnded) return;
     final clean = _cleanTextForTts(sentence).trim();
     if (clean.isEmpty) return;
     // Safety cap: if AI sends a mega-sentence (20+ words), truncate to 20 words
@@ -1029,6 +1038,12 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
   }
 
   void _pumpTts() {
+    if (_callEnded) {
+      _ttsSpeaking = false;
+      _currentTtsSentence = '';
+      _ttsQueue.clear();
+      return;
+    }
     if (_ttsSpeaking) return;
     if (_ttsQueue.isEmpty) {
       log.tts('TTS queue empty → going back to listening');
@@ -1057,6 +1072,12 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
   /// Called when a sentence finishes naturally, is cancelled (barge-in), or
   /// errors. Advances the queue, or aborts it when a barge-in is in progress.
   void _onSentenceDone() {
+    if (_callEnded) {
+      _ttsSpeaking = false;
+      _currentTtsSentence = '';
+      _ttsQueue.clear();
+      return;
+    }
     if (!_ttsSpeaking) return;
     log.tts('TTS sentence done');
     _ttsSpeaking = false;
@@ -1183,6 +1204,7 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
   // ── Intro / manual interrupt ───────────────────────────────────────────────
 
   Future<void> _fetchAndSpeakIntro() async {
+    if (_callEnded) return;
     if (_introFetched && _segments.isNotEmpty) return;
     String? intro;
     try {
@@ -1194,11 +1216,13 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
           if (widget.briefing) 'briefing': 'true',
         },
       );
+      if (_callEnded) return;
       intro = res.data['intro'] as String?;
       log.tts('Call intro received: "${intro ?? ""}"');
     } catch (e) {
       log.err('Intro fetch error: $e');
     }
+    if (_callEnded) return;
     final text = (intro != null && intro.isNotEmpty)
         ? intro
         : widget.briefing
@@ -1289,9 +1313,17 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
     _processingActive = false;
     _ttsSpeaking = false;
     _bargeInRequested = false;
-    await _tts.stop();
-    log.tts('TTS stopped');
+    _currentTtsSentence = '';
     _ttsQueue.clear();
+    _unspokenBuffer = '';
+    try {
+      await _tts.stop();
+    } catch (_) {}
+    _ttsQueue.clear();
+    try {
+      await FlutterCallkitIncoming.endAllCalls();
+    } catch (_) {}
+    log.tts('TTS stopped');
     await _stopMicStream();
 
     try {
@@ -1335,23 +1367,6 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
     }
   }
 
-  String _statusLabel() {
-    switch (_phase) {
-      case VoiceCallPhase.connecting:
-        return 'Connecting…';
-      case VoiceCallPhase.listening:
-        return 'Listening…';
-      case VoiceCallPhase.userSpeaking:
-        return 'You are speaking…';
-      case VoiceCallPhase.processing:
-        return 'Thinking…';
-      case VoiceCallPhase.aiSpeaking:
-        return 'Speaking…';
-      case VoiceCallPhase.idle:
-        return '';
-    }
-  }
-
   String _formatDuration(Duration d) {
     final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
     final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
@@ -1365,158 +1380,782 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
     final aiName = ref.watch(currentUserProvider)?.aiName ?? 'Rose';
 
     return Scaffold(
+      backgroundColor: const Color(0xFF090A15),
       resizeToAvoidBottomInset: false,
       body: Stack(
         children: [
-          if (_isVisionActive && _latestCameraFrame != null)
+          // Background: Camera feed (if active) or dynamic animated cosmos
+          if (_isVisionActive && _latestCameraFrame != null) ...[
             Positioned.fill(
               child: Image.memory(
                 base64Decode(_latestCameraFrame!),
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
               ),
-            )
-          else
+            ),
+            Positioned.fill(
+              child: Container(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.black.withValues(alpha: 0.65),
+                      Colors.black.withValues(alpha: 0.40),
+                      Colors.black.withValues(alpha: 0.85),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ] else ...[
             const Positioned.fill(
               child: AnimatedGradientBackground(child: SizedBox()),
             ),
-          const Positioned(
-              top: -160,
-              right: -80,
-              child: GlowOrb(
-                  color: Color(0xFF9B7FE8), size: 320, opacity: 0.14)),
             const Positioned(
-                bottom: -100,
-                left: -80,
-                child: GlowOrb(
-                    color: Color(0xFF5B8DEF), size: 300, opacity: 0.10)),
-            SafeArea(
-              child: Column(
+              top: -120,
+              right: -60,
+              child: GlowOrb(
+                color: Color(0xFF9B7FE8),
+                size: 320,
+                opacity: 0.18,
+              ),
+            ),
+            const Positioned(
+              bottom: -80,
+              left: -60,
+              child: GlowOrb(
+                color: Color(0xFF5B8DEF),
+                size: 300,
+                opacity: 0.14,
+              ),
+            ),
+            const Positioned(
+              top: 260,
+              right: -100,
+              child: GlowOrb(
+                color: Color(0xFFFF6B9D),
+                size: 260,
+                opacity: 0.10,
+              ),
+            ),
+          ],
+
+          // Main Call Interface
+          SafeArea(
+            child: Column(
+              children: [
+                _buildHeader(context, aiName),
+                const SizedBox(height: 8),
+                _buildHeroVisualizer(context),
+                const SizedBox(height: 8),
+                _buildStatusPill(context),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: _buildTranscriptBox(context, aiName),
+                ),
+                const SizedBox(height: 14),
+                _buildCallControls(),
+                const SizedBox(height: 14),
+              ],
+            ),
+          ),
+
+          // OCR Document / Camera Vision Overlay
+          if (_ocrData != null)
+            CameraVisionPanel(
+              ocrData: _ocrData,
+              onClose: () => setState(() => _ocrData = null),
+              onRetake: _captureSnapshot,
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeader(BuildContext context, String aiName) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+      child: Row(
+        children: [
+          // Minimize / Close Button
+          Material(
+            color: Colors.transparent,
+            child: InkWell(
+              onTap: () {
+                HapticFeedback.lightImpact();
+                _endCall();
+              },
+              borderRadius: BorderRadius.circular(20),
+              child: Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Colors.white.withValues(alpha: 0.08),
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.12),
+                    width: 1,
+                  ),
+                ),
+                child: const Icon(
+                  Icons.keyboard_arrow_down_rounded,
+                  color: Colors.white,
+                  size: 26,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 14),
+          // Caller Title & Status
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      aiName,
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                        letterSpacing: 0.3,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF6366F1).withValues(alpha: 0.2),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color:
+                              const Color(0xFF818CF8).withValues(alpha: 0.4),
+                          width: 0.8,
+                        ),
+                      ),
+                      child: const Text(
+                        'AI CALL',
+                        style: TextStyle(
+                          fontSize: 9,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFFA5B4FC),
+                          letterSpacing: 0.8,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Row(
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: _phase == VoiceCallPhase.connecting
+                            ? const Color(0xFFFF9F0A)
+                            : const Color(0xFF30D158),
+                        boxShadow: [
+                          BoxShadow(
+                            color: (_phase == VoiceCallPhase.connecting
+                                    ? const Color(0xFFFF9F0A)
+                                    : const Color(0xFF30D158))
+                                .withValues(alpha: 0.6),
+                            blurRadius: 6,
+                            spreadRadius: 1,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      _phase == VoiceCallPhase.connecting
+                          ? 'Connecting…'
+                          : _formatDuration(_callDuration),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white.withValues(alpha: 0.7),
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          // Audio Mode Chip (Speaker vs Earpiece)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: (_isSpeaker
+                      ? const Color(0xFF30D158)
+                      : Colors.white)
+                  .withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: (_isSpeaker
+                        ? const Color(0xFF30D158)
+                        : Colors.white)
+                    .withValues(alpha: 0.2),
+                width: 1,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  _isSpeaker ? Icons.volume_up_rounded : Icons.hearing_rounded,
+                  size: 14,
+                  color:
+                      _isSpeaker ? const Color(0xFF30D158) : Colors.white70,
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  _isSpeaker ? 'Speaker' : 'Earpiece',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color:
+                        _isSpeaker ? const Color(0xFF30D158) : Colors.white70,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeroVisualizer(BuildContext context) {
+    final isAiSpeaking = _phase == VoiceCallPhase.aiSpeaking;
+    final isUserSpeaking = _phase == VoiceCallPhase.userSpeaking;
+    final isProcessing = _phase == VoiceCallPhase.processing;
+
+    return GestureDetector(
+      onTap: () {
+        HapticFeedback.lightImpact();
+        _manualInterrupt();
+      },
+      child: AnimatedBuilder(
+        animation: _orb,
+        builder: (context, child) {
+          final micBoost = isUserSpeaking
+              ? (_currentLevel * 35.0).clamp(0.0, 28.0)
+              : 0.0;
+          final orbPulse = _orb.value; // 0.0 to 1.0
+
+          List<Color> gradientColors;
+          List<BoxShadow> glowShadows;
+
+          if (isAiSpeaking) {
+            gradientColors = const [
+              Color(0xFFFF3366),
+              Color(0xFF9333EA),
+              Color(0xFF4F46E5),
+            ];
+            glowShadows = [
+              BoxShadow(
+                color: const Color(0xFFFF3366).withValues(alpha: 0.45),
+                blurRadius: 36 + orbPulse * 16,
+                spreadRadius: 4 + orbPulse * 4,
+              ),
+              BoxShadow(
+                color: const Color(0xFF9333EA).withValues(alpha: 0.35),
+                blurRadius: 60 + orbPulse * 20,
+                spreadRadius: 8 + orbPulse * 6,
+              ),
+            ];
+          } else if (isUserSpeaking) {
+            gradientColors = const [
+              Color(0xFF00F2FE),
+              Color(0xFF0EA5E9),
+              Color(0xFF3B82F6),
+            ];
+            glowShadows = [
+              BoxShadow(
+                color: const Color(0xFF00F2FE).withValues(alpha: 0.55),
+                blurRadius: 32 + micBoost,
+                spreadRadius: 4 + micBoost * 0.4,
+              ),
+              BoxShadow(
+                color: const Color(0xFF0EA5E9).withValues(alpha: 0.35),
+                blurRadius: 50 + micBoost * 1.5,
+                spreadRadius: 8 + micBoost * 0.5,
+              ),
+            ];
+          } else if (isProcessing) {
+            gradientColors = const [
+              Color(0xFFF59E0B),
+              Color(0xFFD946EF),
+              Color(0xFF6366F1),
+            ];
+            glowShadows = [
+              BoxShadow(
+                color: const Color(0xFFD946EF).withValues(alpha: 0.45),
+                blurRadius: 35 + orbPulse * 12,
+                spreadRadius: 4 + orbPulse * 3,
+              ),
+            ];
+          } else {
+            gradientColors = const [
+              Color(0xFF8B5CF6),
+              Color(0xFF6366F1),
+              Color(0xFF3B82F6),
+            ];
+            glowShadows = [
+              BoxShadow(
+                color: const Color(0xFF8B5CF6)
+                    .withValues(alpha: 0.3 + orbPulse * 0.15),
+                blurRadius: 28 + orbPulse * 14,
+                spreadRadius: 2 + orbPulse * 3,
+              ),
+            ];
+          }
+
+          return Center(
+            child: SizedBox(
+              width: 170,
+              height: 170,
+              child: Stack(
+                alignment: Alignment.center,
                 children: [
-                  const Spacer(),
-                  _buildHeader(context, aiName),
-                  const SizedBox(height: 6),
-                  // Transcript box — compact, scrollable, shows BOTH the AI
-                  // and the user live. No duplication with anything else.
-                  _buildTranscriptBox(context, aiName),
-                  const Spacer(flex: 2),
-                  _buildCallControls(),
-                  const SizedBox(height: 24),
+                  // Outer ripple ring 1 (Reactive to audio energy & pulse)
+                  Container(
+                    width:
+                        160 + (isUserSpeaking ? micBoost * 1.2 : orbPulse * 14),
+                    height:
+                        160 + (isUserSpeaking ? micBoost * 1.2 : orbPulse * 14),
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: (isUserSpeaking
+                                ? const Color(0xFF00F2FE)
+                                : isAiSpeaking
+                                    ? const Color(0xFFFF3366)
+                                    : const Color(0xFF8B5CF6))
+                            .withValues(
+                                alpha: (0.25 - (orbPulse * 0.15))
+                                    .clamp(0.05, 0.3)),
+                        width: 1.5,
+                      ),
+                    ),
+                  ),
+                  // Outer ripple ring 2
+                  Container(
+                    width:
+                        142 + (isUserSpeaking ? micBoost * 0.7 : orbPulse * 8),
+                    height:
+                        142 + (isUserSpeaking ? micBoost * 0.7 : orbPulse * 8),
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: (isUserSpeaking
+                                ? const Color(0xFF38BDF8)
+                                : isAiSpeaking
+                                    ? const Color(0xFFD946EF)
+                                    : const Color(0xFFA855F7))
+                            .withValues(
+                                alpha: (0.35 - (orbPulse * 0.1))
+                                    .clamp(0.1, 0.4)),
+                        width: 1.5,
+                      ),
+                    ),
+                  ),
+                  // Core Orb with gradient & radiant glow
+                  Container(
+                    width: 114 + (isUserSpeaking ? micBoost * 0.3 : 0.0),
+                    height: 114 + (isUserSpeaking ? micBoost * 0.3 : 0.0),
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: RadialGradient(
+                        center: const Alignment(-0.25, -0.3),
+                        radius: 0.9,
+                        colors: gradientColors,
+                      ),
+                      boxShadow: glowShadows,
+                    ),
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        // Specular highlight on top
+                        Positioned(
+                          top: 12,
+                          left: 20,
+                          child: Container(
+                            width: 44,
+                            height: 22,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(20),
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                  Colors.white.withValues(alpha: 0.45),
+                                  Colors.white.withValues(alpha: 0.0),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        // Center animation / wave bars
+                        if (isAiSpeaking)
+                          _AudioWaveform(pulse: orbPulse)
+                        else if (isUserSpeaking)
+                          const Icon(
+                            Icons.mic_rounded,
+                            size: 38,
+                            color: Colors.white,
+                          )
+                        else if (isProcessing)
+                          RotationTransition(
+                            turns: _orb,
+                            child: const Icon(
+                              Icons.auto_awesome,
+                              size: 34,
+                              color: Colors.white,
+                            ),
+                          )
+                        else
+                          const Icon(
+                            Icons.graphic_eq_rounded,
+                            size: 34,
+                            color: Colors.white,
+                          ),
+                      ],
+                    ),
+                  ),
                 ],
               ),
             ),
-            if (_ocrData != null)
-              CameraVisionPanel(
-                ocrData: _ocrData,
-                onClose: () => setState(() => _ocrData = null),
-                onRetake: _captureSnapshot,
-              ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildStatusPill(BuildContext context) {
+    Color pillBg;
+    Color borderColor;
+    Color textColor;
+    IconData icon;
+    String text;
+
+    switch (_phase) {
+      case VoiceCallPhase.connecting:
+        pillBg = const Color(0xFFFF9F0A).withValues(alpha: 0.15);
+        borderColor = const Color(0xFFFF9F0A).withValues(alpha: 0.4);
+        textColor = const Color(0xFFFFD60A);
+        icon = Icons.sync_rounded;
+        text = 'Connecting to ROSE…';
+        break;
+      case VoiceCallPhase.listening:
+        pillBg = const Color(0xFF30D158).withValues(alpha: 0.14);
+        borderColor = const Color(0xFF30D158).withValues(alpha: 0.35);
+        textColor = const Color(0xFF68D391);
+        icon = Icons.graphic_eq_rounded;
+        text = 'Listening… Speak anytime';
+        break;
+      case VoiceCallPhase.userSpeaking:
+        pillBg = const Color(0xFF00F2FE).withValues(alpha: 0.16);
+        borderColor = const Color(0xFF00F2FE).withValues(alpha: 0.45);
+        textColor = const Color(0xFF7DD3FC);
+        icon = Icons.mic_rounded;
+        text = 'Listening to you…';
+        break;
+      case VoiceCallPhase.processing:
+        pillBg = const Color(0xFFD946EF).withValues(alpha: 0.16);
+        borderColor = const Color(0xFFD946EF).withValues(alpha: 0.45);
+        textColor = const Color(0xFFF0ABFC);
+        icon = Icons.auto_awesome;
+        text = 'Thinking…';
+        break;
+      case VoiceCallPhase.aiSpeaking:
+        pillBg = const Color(0xFFFF3366).withValues(alpha: 0.15);
+        borderColor = const Color(0xFFFF3366).withValues(alpha: 0.4);
+        textColor = const Color(0xFFFDA4AF);
+        icon = Icons.volume_up_rounded;
+        text = 'Speaking • Tap orb to interrupt';
+        break;
+      case VoiceCallPhase.idle:
+        pillBg = Colors.white.withValues(alpha: 0.08);
+        borderColor = Colors.white.withValues(alpha: 0.15);
+        textColor = Colors.white70;
+        icon = Icons.check_circle_outline_rounded;
+        text = 'Ready';
+        break;
+    }
+
+    return Center(
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 250),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+        decoration: BoxDecoration(
+          color: pillBg,
+          borderRadius: BorderRadius.circular(24),
+          border: Border.all(color: borderColor, width: 1),
+          boxShadow: [
+            BoxShadow(
+              color: borderColor.withValues(alpha: 0.2),
+              blurRadius: 12,
+              spreadRadius: 1,
+            ),
           ],
         ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 15, color: textColor),
+            const SizedBox(width: 8),
+            Text(
+              text,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: textColor,
+                letterSpacing: 0.2,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
   Widget _buildTranscriptBox(BuildContext context, String aiName) {
     final display = _displaySegments();
-    final boxHeight =
-        (MediaQuery.sizeOf(context).height * 0.33).clamp(150.0, 260.0);
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-      child: SizedBox(
-        height: boxHeight,
-        child: GlassCard(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // Box header
-              Row(
+      padding: const EdgeInsets.symmetric(horizontal: 18),
+      child: Container(
+        decoration: BoxDecoration(
+          color: const Color(0xFF0F111E).withValues(alpha: 0.65),
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(
+            color: Colors.white.withValues(alpha: 0.1),
+            width: 1,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.3),
+              blurRadius: 20,
+              offset: const Offset(0, 4),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(22),
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Icon(Icons.subject_rounded,
-                      size: 16, color: AppColors.rosePurple),
-                  const SizedBox(width: 6),
-                  Text(
-                    'Transcript',
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          color: AppColors.rosePurple,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.5,
+                  // Transcript card header
+                  Row(
+                    children: [
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: _phase == VoiceCallPhase.aiSpeaking ||
+                                  _phase == VoiceCallPhase.userSpeaking
+                              ? const Color(0xFF30D158)
+                              : Colors.white38,
+                          boxShadow: [
+                            if (_phase == VoiceCallPhase.aiSpeaking ||
+                                _phase == VoiceCallPhase.userSpeaking)
+                              const BoxShadow(
+                                color: Color(0xFF30D158),
+                                blurRadius: 6,
+                              ),
+                          ],
                         ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              // Scrollable transcript list — newest at the bottom.
-              Expanded(
-                child: Scrollbar(
-                  controller: _transcriptScroll,
-                  thumbVisibility: true,
-                  radius: const Radius.circular(8),
-                  child: display.isEmpty
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 24),
-                            child: Text(
-                              'Ask $aiName anything — your conversation appears here.',
-                              textAlign: TextAlign.center,
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .bodySmall
-                                  ?.copyWith(color: AppColors.darkTextTertiary),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        'CONVERSATION',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.2,
+                          color: Colors.white.withValues(alpha: 0.5),
+                        ),
+                      ),
+                      const Spacer(),
+                      if (display.isNotEmpty)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.08),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            '${display.length} turns',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w500,
+                              color: Colors.white.withValues(alpha: 0.5),
                             ),
                           ),
-                        )
-                      : ListView.builder(
-                          controller: _transcriptScroll,
-                          reverse: true,
-                          physics: const BouncingScrollPhysics(),
-                          itemCount: display.length,
-                          itemBuilder: (context, i) {
-                            final idx = display.length - 1 - i;
-                            final s = display[idx];
-                            return Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 6, vertical: 2),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(6),
-                                      color: (s.isUser
-                                              ? AppColors.roseBlue
-                                              : AppColors.rosePurple)
-                                          .withValues(alpha: 0.15),
-                                    ),
-                                    child: Text(
-                                      s.isUser ? 'You' : aiName,
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w600,
-                                        color: s.isUser
-                                            ? AppColors.roseBlue
-                                            : AppColors.rosePurple,
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  // Transcript message list
+                  Expanded(
+                    child: display.isEmpty
+                        ? Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.graphic_eq_rounded,
+                                  size: 28,
+                                  color: Colors.white.withValues(alpha: 0.25),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  'Speak naturally to $aiName',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: Colors.white.withValues(alpha: 0.7),
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  'Your conversation will appear here in real-time.',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: Colors.white.withValues(alpha: 0.4),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : Scrollbar(
+                            controller: _transcriptScroll,
+                            thumbVisibility: false,
+                            radius: const Radius.circular(8),
+                            child: ListView.builder(
+                              controller: _transcriptScroll,
+                              reverse: true,
+                              physics: const BouncingScrollPhysics(),
+                              itemCount: display.length,
+                              itemBuilder: (context, i) {
+                                final idx = display.length - 1 - i;
+                                final s = display[idx];
+                                final isUser = s.isUser;
+                                final isLive = idx == display.length - 1 &&
+                                    ((isUser && _liveUserText.isNotEmpty) ||
+                                        (!isUser && _liveAiText.isNotEmpty));
+
+                                return Padding(
+                                  padding: const EdgeInsets.only(bottom: 10),
+                                  child: Align(
+                                    alignment: isUser
+                                        ? Alignment.centerRight
+                                        : Alignment.centerLeft,
+                                    child: Container(
+                                      constraints: BoxConstraints(
+                                        maxWidth:
+                                            MediaQuery.sizeOf(context).width *
+                                                0.76,
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 12, vertical: 8),
+                                      decoration: BoxDecoration(
+                                        color: isUser
+                                            ? const Color(0xFF1E293B)
+                                                .withValues(alpha: 0.8)
+                                            : const Color(0xFF2E1065)
+                                                .withValues(alpha: 0.75),
+                                        borderRadius: BorderRadius.only(
+                                          topLeft: const Radius.circular(16),
+                                          topRight: const Radius.circular(16),
+                                          bottomLeft:
+                                              Radius.circular(isUser ? 16 : 4),
+                                          bottomRight:
+                                              Radius.circular(isUser ? 4 : 16),
+                                        ),
+                                        border: Border.all(
+                                          color: (isUser
+                                                  ? const Color(0xFF38BDF8)
+                                                  : const Color(0xFFA855F7))
+                                              .withValues(
+                                                  alpha: isLive ? 0.45 : 0.2),
+                                          width: 1,
+                                        ),
+                                      ),
+                                      child: Column(
+                                        crossAxisAlignment: isUser
+                                            ? CrossAxisAlignment.end
+                                            : CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                isUser
+                                                    ? 'YOU'
+                                                    : aiName.toUpperCase(),
+                                                style: TextStyle(
+                                                  fontSize: 9,
+                                                  fontWeight: FontWeight.w700,
+                                                  letterSpacing: 0.8,
+                                                  color: isUser
+                                                      ? const Color(0xFF38BDF8)
+                                                      : const Color(0xFFD8B4FE),
+                                                ),
+                                              ),
+                                              if (isLive) ...[
+                                                const SizedBox(width: 4),
+                                                Container(
+                                                  width: 5,
+                                                  height: 5,
+                                                  decoration: BoxDecoration(
+                                                    shape: BoxShape.circle,
+                                                    color: isUser
+                                                        ? const Color(0xFF38BDF8)
+                                                        : const Color(0xFFD8B4FE),
+                                                  ),
+                                                ),
+                                              ],
+                                            ],
+                                          ),
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            s.text,
+                                            style: const TextStyle(
+                                              fontSize: 13,
+                                              height: 1.4,
+                                              color: Colors.white,
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ),
                                   ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      s.text,
-                                      style: const TextStyle(
-                                          fontSize: 13, height: 1.4),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
-                        ),
-                ),
+                                );
+                              },
+                            ),
+                          ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -1526,7 +2165,7 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
   // ── Camera Vision ─────────────────────────────────────────────────────────
 
   Future<void> _toggleVision() async {
-    final channel = const MethodChannel('rose/camera');
+    const channel = MethodChannel('rose/camera');
     if (_isVisionActive) {
       await channel.invokeMethod('stopCameraStream');
       _cameraStreamSub?.cancel();
@@ -1552,7 +2191,7 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
 
   Future<void> _captureSnapshot() async {
     try {
-      final channel = const MethodChannel('rose/camera');
+      const channel = MethodChannel('rose/camera');
       final base64Image = await channel.invokeMethod<String>('captureSnapshot');
       // In a real flow, this image could be sent to Gemini via WebSocket for OCR.
       // We simulate receiving OCR data here, but real implementation would wait
@@ -1581,146 +2220,83 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
     return list;
   }
 
-  Widget _buildHeader(BuildContext context, String aiName) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
-      child: GlassCard(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        child: Row(
-          children: [
-            // Mini orb — the ROSE emblem, same small size as the icon it
-            // replaces. It pulses gently and tapping it still interrupts ROSE
-            // (same action the big center orb used to have).
-            GestureDetector(
-              onTap: _manualInterrupt,
-              child: AnimatedBuilder(
-                animation: _orb,
-                builder: (context, child) {
-                  final isAiSpeaking = _phase == VoiceCallPhase.aiSpeaking;
-                  final isUserActive = _phase == VoiceCallPhase.userSpeaking;
-                  final micScale = isUserActive
-                      ? (_currentLevel * 0.12).clamp(0.0, 0.12)
-                      : 0.0;
-                  return Transform.scale(
-                    scale: 1.0 + micScale,
-                    child: Container(
-                      width: 42,
-                      height: 42,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        gradient: RadialGradient(
-                          colors: isAiSpeaking
-                              ? const [Color(0xFF9B7FE8), Color(0xFF5B8DEF)]
-                              : isUserActive
-                                  ? const [Color(0xFF5B8DEF), Color(0xFF4ECDC4)]
-                                  : const [
-                                      Color(0xFFFF6B9D),
-                                      Color(0xFF9B7FE8)
-                                    ],
-                        ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: (isAiSpeaking
-                                    ? AppColors.rosePurple
-                                    : AppColors.roseBlue)
-                                .withValues(alpha: 0.4),
-                            blurRadius: 10 + _orb.value * 6,
-                            spreadRadius: 1 + _orb.value * 2,
-                          ),
-                        ],
-                      ),
-                      child: Icon(
-                        isAiSpeaking
-                            ? Icons.graphic_eq_rounded
-                            : isUserActive
-                                ? Icons.mic_rounded
-                                : Icons.auto_awesome,
-                        size: 20,
-                        color: Colors.white,
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(aiName,
-                      style: Theme.of(context)
-                          .textTheme
-                          .titleMedium
-                          ?.copyWith(fontWeight: FontWeight.w700)),
-                  Text(_statusLabel(),
-                      style: Theme.of(context).textTheme.bodySmall),
-                ],
-              ),
-            ),
-            Text(
-              _formatDuration(_callDuration),
-              style: const TextStyle(
-                fontWeight: FontWeight.w600,
-                color: AppColors.rosePurple,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _buildCallControls() {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 24),
-      child: Column(
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: [
-              _ControlButton(
-                icon: _isMuted ? Icons.mic_off_rounded : Icons.mic_rounded,
-                label: _isMuted ? 'Unmute' : 'Mute',
-                color: _isMuted ? AppColors.error : null,
-                onTap: _toggleMute,
-              ),
-              GestureDetector(
-                onTap: _endCall,
-                child: Container(
-                  width: 68,
-                  height: 68,
-                  decoration: const BoxDecoration(
+          // Mute Toggle
+          _CallDockButton(
+            icon: _isMuted ? Icons.mic_off_rounded : Icons.mic_rounded,
+            label: _isMuted ? 'Muted' : 'Mute',
+            isActive: _isMuted,
+            activeColor: const Color(0xFFFF453A),
+            onTap: _toggleMute,
+          ),
+          // Speakerphone Toggle
+          _CallDockButton(
+            icon: _isSpeaker ? Icons.volume_up_rounded : Icons.hearing_rounded,
+            label: _isSpeaker ? 'Speaker' : 'Earpiece',
+            isActive: _isSpeaker,
+            activeColor: const Color(0xFF30D158),
+            onTap: _toggleSpeaker,
+          ),
+          // Vision Camera Toggle
+          _CallDockButton(
+            icon: _isVisionActive
+                ? Icons.videocam_rounded
+                : Icons.videocam_outlined,
+            label: 'Vision',
+            isActive: _isVisionActive,
+            activeColor: const Color(0xFF00F2FE),
+            onTap: _toggleVision,
+          ),
+          // End Call Hero Button
+          GestureDetector(
+            onTap: () {
+              HapticFeedback.mediumImpact();
+              _endCall();
+            },
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 62,
+                  height: 62,
+                  decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    gradient: LinearGradient(
-                      colors: [Color(0xFFFF4B4B), Color(0xFFFF1744)],
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFFFF3B30), Color(0xFFD70015)],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
                     ),
                     boxShadow: [
                       BoxShadow(
-                        color: Color(0x66FF1744),
+                        color: const Color(0xFFFF3B30).withValues(alpha: 0.5),
                         blurRadius: 20,
-                        spreadRadius: 4,
+                        spreadRadius: 2,
                       ),
                     ],
                   ),
-                  child: const Icon(Icons.call_end_rounded,
-                      color: Colors.white, size: 28),
+                  child: const Icon(
+                    Icons.call_end_rounded,
+                    color: Colors.white,
+                    size: 28,
+                  ),
                 ),
-              ),
-              _ControlButton(
-                icon: _isSpeaker
-                    ? Icons.volume_up_rounded
-                    : Icons.volume_down_rounded,
-                label: _isSpeaker ? 'Speaker' : 'Earpiece',
-                onTap: _toggleSpeaker,
-              ),
-              _ControlButton(
-                icon: _isVisionActive ? Icons.videocam_rounded : Icons.videocam_off_rounded,
-                label: 'Vision',
-                color: _isVisionActive ? AppColors.roseCyan : null,
-                onTap: _toggleVision,
-              ),
-            ],
+                const SizedBox(height: 6),
+                const Text(
+                  'End',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFFFF453A),
+                  ),
+                ),
+              ],
+            ),
           ),
         ],
       ),
@@ -1728,50 +2304,105 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
   }
 }
 
-class _ControlButton extends StatelessWidget {
+class _AudioWaveform extends StatelessWidget {
+  final double pulse;
+  const _AudioWaveform({required this.pulse});
+
+  @override
+  Widget build(BuildContext context) {
+    final heights = [
+      12.0 + sin(pulse * pi * 2) * 8.0,
+      22.0 + cos(pulse * pi * 2) * 12.0,
+      32.0 + sin(pulse * pi * 2 + 1.0) * 14.0,
+      24.0 + cos(pulse * pi * 2 + 2.0) * 10.0,
+      14.0 + sin(pulse * pi * 2 + 3.0) * 8.0,
+    ];
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: List.generate(5, (index) {
+        return Container(
+          margin: const EdgeInsets.symmetric(horizontal: 2.5),
+          width: 4,
+          height: heights[index].clamp(6.0, 42.0),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(4),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.white.withValues(alpha: 0.5),
+                blurRadius: 4,
+              ),
+            ],
+          ),
+        );
+      }),
+    );
+  }
+}
+
+class _CallDockButton extends StatelessWidget {
   final IconData icon;
   final String label;
-  final Color? color;
+  final bool isActive;
+  final Color activeColor;
   final VoidCallback onTap;
 
-  const _ControlButton({
+  const _CallDockButton({
     required this.icon,
     required this.label,
-    this.color,
+    required this.isActive,
+    required this.activeColor,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final defaultIconColor = isDark ? Colors.white70 : Colors.black54;
-    final defaultBorderColor = isDark ? Colors.white24 : Colors.black12;
-    final defaultBgColor =
-        isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.05);
-
     return GestureDetector(
-      onTap: onTap,
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
           Container(
-            width: 56,
-            height: 56,
+            width: 54,
+            height: 54,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: color != null
-                  ? color!.withValues(alpha: 0.15)
-                  : defaultBgColor,
-              border:
-                  Border.all(color: color ?? defaultBorderColor, width: 1.5),
+              color: isActive
+                  ? activeColor.withValues(alpha: 0.2)
+                  : Colors.white.withValues(alpha: 0.08),
+              border: Border.all(
+                color: isActive
+                    ? activeColor.withValues(alpha: 0.8)
+                    : Colors.white.withValues(alpha: 0.15),
+                width: 1.5,
+              ),
+              boxShadow: [
+                if (isActive)
+                  BoxShadow(
+                    color: activeColor.withValues(alpha: 0.35),
+                    blurRadius: 12,
+                    spreadRadius: 1,
+                  ),
+              ],
             ),
-            child: Icon(icon, color: color ?? defaultIconColor, size: 24),
+            child: Icon(
+              icon,
+              color: isActive ? activeColor : Colors.white70,
+              size: 23,
+            ),
           ),
           const SizedBox(height: 6),
           Text(
             label,
             style: TextStyle(
               fontSize: 11,
-              color: isDark ? Colors.white60 : Colors.black54,
+              fontWeight: FontWeight.w500,
+              color: isActive ? activeColor : Colors.white60,
             ),
           ),
         ],

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/services/notification_service.dart';
@@ -76,12 +77,15 @@ class _IncomingCallScreenState extends ConsumerState<IncomingCallScreen> with Si
 
   void _attendCall() {
     _audioPlayer.stop();
+    try {
+      FlutterCallkitIncoming.endAllCalls();
+    } catch (_) {}
     if (widget.callType == 'voice_call') {
       // Direct two-way conversational voice call
-      context.go('/call/main', extra: {'briefing': widget.isBriefing});
+      context.pushReplacement('/call/main', extra: {'briefing': widget.isBriefing});
     } else {
       // Interactive Checklist Call (Check-in or Reminder)
-      context.go(
+      context.pushReplacement(
         '/call/checklist',
         extra: {
           'call_type': widget.callType,
@@ -94,11 +98,17 @@ class _IncomingCallScreenState extends ConsumerState<IncomingCallScreen> with Si
 
   void _declineCall() {
     _audioPlayer.stop();
+    try {
+      FlutterCallkitIncoming.endAllCalls();
+    } catch (_) {}
     context.pop();
   }
 
   void _snoozeCall() {
     _audioPlayer.stop();
+    try {
+      FlutterCallkitIncoming.endAllCalls();
+    } catch (_) {}
     // Snooze (see the note under the notification call below).
     
     // Shown IMMEDIATELY, not in five minutes: `showStandardNotification` takes

@@ -9,10 +9,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
 import '../../../shared/widgets/glass_widgets.dart';
 import '../../../core/theme/app_theme.dart';
-import '../../../core/constants/app_constants.dart';
 import '../../../core/network/api_service.dart';
 import '../../../core/services/notification_service.dart';
-import '../../../core/services/proactive_notification_service.dart';
 import '../../auth/providers/auth_provider.dart';
 import '../../../shared/providers/theme_provider.dart';
 
@@ -37,7 +35,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   TimeOfDay _checkinTime = const TimeOfDay(hour: 8, minute: 0);
   TimeOfDay _briefingCallTime = const TimeOfDay(hour: 8, minute: 0);
   bool _isSaving = false;
-  bool _notificationAccessGranted = false;
   bool _accessibilityEnabled = false;
   String _defaultReminderChannel = 'call';
   String? _customRingtonePath;
@@ -127,76 +124,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
-  Future<void> _showEditServerUrlDialog() async {
-    final controller = TextEditingController(text: ApiConstants.baseUrl);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1B2E),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Text('Backend Server URL', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'USB-connected Android (recommended): http://127.0.0.1:8000\n\nWiFi / same network: http://<your-PC-LAN-IP>:8000\n\nMake sure start.bat is running on your PC.',
-              style: TextStyle(color: AppColors.darkTextSecondary, fontSize: 13),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: controller,
-              style: const TextStyle(color: Colors.white),
-              decoration: InputDecoration(
-                filled: true,
-                fillColor: Colors.white10,
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                hintText: 'http://127.0.0.1:8000',
-                hintStyle: const TextStyle(color: Colors.white38),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white70)),
-          ),
-          TextButton(
-            onPressed: () {
-              controller.text = 'http://127.0.0.1:8000';
-            },
-            child: const Text('Reset Default', style: TextStyle(color: AppColors.roseCyan)),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppColors.rosePurple,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            ),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Save', style: TextStyle(color: Colors.white)),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmed == true && controller.text.trim().isNotEmpty) {
-      final newUrl = controller.text.trim();
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('api_base_url', newUrl);
-      ApiService.updateBaseUrl(newUrl);
-      if (mounted) {
-        setState(() {});
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Server URL updated to $newUrl'),
-            backgroundColor: AppColors.rosePurple,
-          ),
-        );
-      }
-    }
-    controller.dispose();
-  }
 
   @override
   void dispose() {
@@ -207,7 +134,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _checkProactivePermissions() async {
-    final notif = await ProactiveNotificationService.instance.isNotificationAccessGranted();
     bool a11y = false;
     try {
       const ch = MethodChannel('rose/audio');
@@ -215,7 +141,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     } catch (_) {}
     if (mounted) {
       setState(() {
-        _notificationAccessGranted = notif;
         _accessibilityEnabled = a11y;
       });
     }
@@ -519,28 +444,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           ),
 
                           const SizedBox(height: 24),
-                          
-                          // Default Reminder Channel
-                          const _SectionHeader(title: 'Reminders', icon: Icons.alarm_rounded),
-                          const SizedBox(height: 12),
-                          GlassCard(
-                            padding: const EdgeInsets.all(16),
-                            child: DropdownButtonFormField<String>(
-                              initialValue: _defaultReminderChannel,
-                              decoration: InputDecoration(
-                                labelText: 'Default Channel',
-                                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                              ),
-                              items: const [
-                                DropdownMenuItem(value: 'call', child: Text('AI Call')),
-                                DropdownMenuItem(value: 'notification', child: Text('Notification')),
-                                DropdownMenuItem(value: 'text', child: Text('SMS Message')),
-                              ],
-                              onChanged: (v) => setState(() => _defaultReminderChannel = v!),
-                            ),
-                          ),
-
-                          const SizedBox(height: 24),
 
                           // Custom Ringtone Selection
                           const _SectionHeader(title: 'Call Ringtone', icon: Icons.music_note_rounded),
@@ -719,10 +622,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
 
 
-                          // ── Notification Monitoring ────────────────────────
+                          const SizedBox(height: 24),
+
+                          // ── WhatsApp Automation ────────────────────────
                           const _SectionHeader(
-                            title: 'Notification Monitoring',
-                            icon: Icons.notifications_active_rounded,
+                            title: 'WhatsApp Automation',
+                            icon: Icons.chat_rounded,
                           ),
                           const SizedBox(height: 12),
                           GlassCard(
@@ -732,36 +637,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               borderRadius: BorderRadius.circular(20),
                               child: Column(
                                 children: [
-                                  ListTile(
-                                    leading: Icon(
-                                      Icons.sms_rounded,
-                                      color: _notificationAccessGranted
-                                          ? Colors.greenAccent
-                                          : AppColors.roseBlue,
-                                    ),
-                                    title: const Text('SMS & Email Auto-Log'),
-                                    subtitle: Text(
-                                      _notificationAccessGranted
-                                          ? 'Active — bank transactions auto-saved to Expenses'
-                                          : 'Tap to enable — reads SMS & email for bank transactions',
-                                    ),
-                                    trailing: _notificationAccessGranted
-                                        ? const Icon(Icons.check_circle, color: Colors.greenAccent, size: 20)
-                                        : const Icon(Icons.arrow_forward_ios_rounded, size: 16),
-                                    onTap: () async {
-                                      if (!_notificationAccessGranted) {
-                                        try {
-                                          const ch = MethodChannel('rose/audio');
-                                          await ch.invokeMethod('openNotificationAccessSettings');
-                                          await Future.delayed(const Duration(seconds: 2));
-                                          _checkProactivePermissions();
-                                        } catch (e) {
-                                          debugPrint('Notification access: $e');
-                                        }
-                                      }
-                                    },
-                                  ),
-                                  const Divider(height: 1),
                                   ListTile(
                                     leading: Icon(
                                       Icons.accessibility_new_rounded,
@@ -792,29 +667,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                     },
                                   ),
                                 ],
-                              ),
-                            ),
-                          ),
-
-                          const SizedBox(height: 24),
-
-                          // Server & Network
-                          const _SectionHeader(title: 'Server & Network', icon: Icons.wifi_rounded),
-                          const SizedBox(height: 12),
-                          GlassCard(
-                            padding: const EdgeInsets.all(4),
-                            child: Material(
-                              color: Colors.transparent,
-                              borderRadius: BorderRadius.circular(20),
-                              child: ListTile(
-                                leading: const Icon(Icons.dns_rounded, color: AppColors.roseCyan),
-                                title: const Text('Backend Server URL'),
-                                subtitle: Text(
-                                  ApiConstants.baseUrl,
-                                  style: const TextStyle(fontSize: 12, color: AppColors.darkTextSecondary),
-                                ),
-                                trailing: const Icon(Icons.edit_rounded, color: AppColors.rosePurple, size: 20),
-                                onTap: _showEditServerUrlDialog,
                               ),
                             ),
                           ),

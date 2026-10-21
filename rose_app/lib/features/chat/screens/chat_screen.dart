@@ -878,8 +878,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             ),
           ),
           PopupMenuButton<String>(
-            icon: const Icon(Icons.more_vert_rounded, size: 22, color: AppColors.roseCyan),
-            tooltip: 'Menu',
+            icon: Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: AppColors.roseCyan.withValues(alpha: 0.12),
+                border: Border.all(color: AppColors.roseCyan.withValues(alpha: 0.35), width: 1.2),
+              ),
+              child: const Icon(Icons.widgets_rounded, size: 18, color: AppColors.roseCyan),
+            ),
+            tooltip: 'Options',
             onSelected: (value) async {
               switch (value) {
                 case 'new_chat':
@@ -1018,104 +1027,120 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     return SafeArea(
       top: false,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-        child: GlassCard(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-          borderRadius: 24,
-          child: Row(
-            children: [
-              // Attachment
-              PopupMenuButton<String>(
-                icon: const Icon(Icons.attach_file_rounded, size: 22),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                onSelected: (v) {
-                  if (v == 'image') _pickImage();
-                  if (v == 'file') _pickFile();
-                },
-                itemBuilder: (_) => [
-                  const PopupMenuItem(value: 'image',
-                    child: Row(children: [
-                      Icon(Icons.image_outlined, size: 18),
-                      SizedBox(width: 8), Text('Image'),
-                    ])),
-                  const PopupMenuItem(value: 'file',
-                    child: Row(children: [
-                      Icon(Icons.attach_file, size: 18),
-                      SizedBox(width: 8), Text('File / PDF / PPT'),
-                    ])),
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            GlassCard(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              borderRadius: 24,
+              child: Row(
+                children: [
+                  // Attachment
+                  PopupMenuButton<String>(
+                    icon: const Icon(Icons.attach_file_rounded, size: 22),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    onSelected: (v) {
+                      if (v == 'image') _pickImage();
+                      if (v == 'file') _pickFile();
+                    },
+                    itemBuilder: (_) => [
+                      const PopupMenuItem(value: 'image',
+                        child: Row(children: [
+                          Icon(Icons.image_outlined, size: 18),
+                          SizedBox(width: 8), Text('Image'),
+                        ])),
+                      const PopupMenuItem(value: 'file',
+                        child: Row(children: [
+                          Icon(Icons.attach_file, size: 18),
+                          SizedBox(width: 8), Text('File / PDF / PPT'),
+                        ])),
+                    ],
+                  ),
+
+                  // Voice Button (shifted to the left)
+                  GestureDetector(
+                    onTap: _toggleRecording,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 200),
+                      width: 40,
+                      height: 40,
+                      margin: const EdgeInsets.only(right: 8),
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: _isRecording ? AppColors.roseGradient : null,
+                        color: _isRecording ? null : Colors.transparent,
+                      ),
+                      child: Icon(
+                        _isRecording ? Icons.mic_rounded : Icons.mic_none_rounded,
+                        color: _isRecording ? Colors.white : (Theme.of(context).brightness == Brightness.dark ? Colors.white70 : Colors.black54),
+                        size: 22,
+                      ),
+                    ),
+                  ),
+
+                  // Text input
+                  Expanded(
+                    child: TextField(
+                      controller: _textController,
+                      maxLines: 4,
+                      minLines: 1,
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: (_) => _sendMessage(),
+                      decoration: const InputDecoration(
+                        hintText: 'Message ROSE...',
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        filled: false,
+                        contentPadding: EdgeInsets.symmetric(horizontal: 0, vertical: 8),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+
+                  // Send / Stop button
+                  GestureDetector(
+                    onTap: () {
+                      if (_isSending) {
+                        chatNotifier.stopReply();
+                        setState(() => _isSending = false);
+                      } else {
+                        _sendMessage();
+                      }
+                    },
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 200),
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: _isSending ? Colors.transparent : null,
+                        border: _isSending ? Border.all(color: AppColors.rosePink, width: 2) : null,
+                        gradient: _isSending ? null : AppColors.primaryGradient,
+                      ),
+                      child: Icon(
+                        _isSending ? Icons.stop_rounded : Icons.send_rounded,
+                        color: _isSending ? AppColors.rosePink : Colors.white,
+                        size: 20,
+                      ),
+                    ),
+                  ),
                 ],
               ),
-
-              // Voice Button (shifted to the left)
-              GestureDetector(
-                onTap: _toggleRecording,
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
-                  width: 40,
-                  height: 40,
-                  margin: const EdgeInsets.only(right: 8),
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: _isRecording ? AppColors.roseGradient : null,
-                    color: _isRecording ? null : Colors.transparent,
-                  ),
-                  child: Icon(
-                    _isRecording ? Icons.mic_rounded : Icons.mic_none_rounded,
-                    color: _isRecording ? Colors.white : (Theme.of(context).brightness == Brightness.dark ? Colors.white70 : Colors.black54),
-                    size: 22,
-                  ),
-                ),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              'Rose is AI and can make mistakes.',
+              style: TextStyle(
+                fontSize: 10.5,
+                color: Theme.of(context).brightness == Brightness.dark
+                    ? Colors.white38
+                    : Colors.black38,
+                letterSpacing: 0.1,
               ),
-
-              // Text input
-              Expanded(
-                child: TextField(
-                  controller: _textController,
-                  maxLines: 4,
-                  minLines: 1,
-                  textInputAction: TextInputAction.send,
-                  onSubmitted: (_) => _sendMessage(),
-                  decoration: const InputDecoration(
-                    hintText: 'Message ROSE...',
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    filled: false,
-                    contentPadding: EdgeInsets.symmetric(horizontal: 0, vertical: 8),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 4),
-
-              // Send / Stop button
-              GestureDetector(
-                onTap: () {
-                  if (_isSending) {
-                    chatNotifier.stopReply();
-                    setState(() => _isSending = false);
-                  } else {
-                    _sendMessage();
-                  }
-                },
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: _isSending ? Colors.transparent : null,
-                    border: _isSending ? Border.all(color: AppColors.rosePink, width: 2) : null,
-                    gradient: _isSending ? null : AppColors.primaryGradient,
-                  ),
-                  child: Icon(
-                    _isSending ? Icons.stop_rounded : Icons.send_rounded,
-                    color: _isSending ? AppColors.rosePink : Colors.white,
-                    size: 20,
-                  ),
-                ),
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

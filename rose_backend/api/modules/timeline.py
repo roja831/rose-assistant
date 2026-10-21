@@ -420,7 +420,13 @@ async def update_timeline_preferences(
             elif source == "calendar_event":
                 item.date = dt_new
             elif source == "reminder":
-                item.time = dt_new
+                # Frontend sends local time (Asia/Kolkata). Reminder.time must be stored in UTC!
+                user_tz = ZoneInfo("Asia/Kolkata")
+                if dt_new.tzinfo is None:
+                    local_dt = dt_new.replace(tzinfo=user_tz)
+                else:
+                    local_dt = dt_new.astimezone(user_tz)
+                item.time = local_dt.astimezone(timezone.utc).replace(tzinfo=None)
             elif source == "shopping":
                 item.deadline = dt_new
         except ValueError:
@@ -434,7 +440,10 @@ async def update_timeline_preferences(
         from core.scheduler.task_scheduler import scheduler
 
         title = getattr(item, "title", getattr(item, "name", "Scheduled Item"))
-        dt = dt_new or getattr(item, "deadline", getattr(item, "start_time", getattr(item, "date", getattr(item, "due_date", None))))
+        if source == "reminder":
+            dt = item.time.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt_new or getattr(item, "deadline", getattr(item, "start_time", getattr(item, "date", getattr(item, "due_date", None))))
         rem_channel = getattr(item, "reminder_channel", None) or channel
 
         if source != "medication" and dt:

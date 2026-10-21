@@ -31,8 +31,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import get_current_user
 from models.database import (
-    Bill, CalendarEvent, ForgetfulnessPattern, Habit,
-    Medication, Memory, Task, User, get_db,
+    Bill, CalendarEvent, Expense, ForgetfulnessPattern, Habit,
+    Medication, MedicationLog, Memory, MonthlyBudget, Task, User, get_db,
 )
 
 router = APIRouter()
@@ -42,7 +42,7 @@ _HABIT_VOCAB = {
     "out", "outside", "leaving", "leave", "going", "go", "office", "college",
     "school", "work", "shop", "market", "gym", "travel", "trip", "wallet",
     "keys", "key", "umbrella", "helmet", "bag", "purse", "charger", "phone",
-    "sleep", "bed", "morning", "medicine", "tablet", "pill", "glasses",
+    "sleep", "bed", "morning", "glasses",
     "spectacles", "id", "card", "badge",
 }
 
@@ -63,6 +63,16 @@ def _tokens(text: str) -> set[str]:
         w for w in re.findall(r"[a-z0-9']+", (text or "").lower())
         if w not in _STOPWORDS and len(w) > 2
     }
+
+
+def _is_medication_text(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(medicine|medication|pill|pills|tablet|tablets|capsule|capsules|dosage|dose|aspirin|syrup)\b",
+            text or "",
+            re.IGNORECASE,
+        )
+    )
 
 
 def _fmt_time(dt: datetime) -> str:
@@ -464,10 +474,12 @@ async def get_hurry_checklist(
         )).scalars().all())
         for h in habits:
             blob = " ".join(filter(None, [h.title, h.description, h.context]))
+            if _is_medication_text(blob):
+                continue
             if _tokens(blob) & _HABIT_VOCAB:
                 title_str = (h.title or "").strip()
                 add(title_str, "habit", 8, "Don't Forget!", "vpn_key")
-                for w in ("wallet", "keys", "key", "charger", "glasses", "medicine", "umbrella", "helmet", "id card"):
+                for w in ("wallet", "keys", "key", "charger", "glasses", "umbrella", "helmet", "id card"):
                     if w in title_str.lower():
                         forget_items_found.append(w)
 
@@ -479,10 +491,12 @@ async def get_hurry_checklist(
             ).limit(100)
         )).scalars().all())
         for mem in mems:
+            if _is_medication_text(mem.content):
+                continue
             if _tokens(mem.content) & _HABIT_VOCAB:
                 mem_str = (mem.content or "").strip()[:120]
                 add(mem_str, "habit", 8, "Don't Forget!", "vpn_key")
-                for w in ("wallet", "keys", "key", "charger", "glasses", "medicine", "umbrella", "helmet", "id card"):
+                for w in ("wallet", "keys", "key", "charger", "glasses", "umbrella", "helmet", "id card"):
                     if w in mem_str.lower():
                         forget_items_found.append(w)
     except Exception:
@@ -519,7 +533,7 @@ async def get_hurry_checklist(
     except Exception:
         pass
 
-    # 4. UPCOMING MEDICATION DOSES ONLY
+    # 4. UPCOMING MEDICATION DOSES ONLY (From user's active prescriptions today)
     try:
         meds = list((await db.execute(
             select(Medication).where(
@@ -527,33 +541,50 @@ async def get_hurry_checklist(
                 Medication.notifications_enabled == True,  # noqa: E712
             )
         )).scalars().all())
+
+        today_start = datetime.combine(today, datetime.min.time())
+        taken_med_ids = set((await db.execute(
+            select(MedicationLog.medication_id).where(
+                MedicationLog.user_id == user.id,
+                MedicationLog.status == "taken",
+                MedicationLog.taken_at >= today_start,
+            )
+        )).scalars().all())
+
         doses = []
         for m in meds:
-            if getattr(m, "is_taken", False):
+            if m.id in taken_med_ids:
                 continue
+            if m.days and m.days.lower() != "all":
+                day_name = now.strftime("%a").lower()
+                if day_name not in m.days.lower():
+                    continue
             try:
                 hh, mm = (int(x) for x in str(m.time).split(":")[:2])
             except (TypeError, ValueError):
                 continue
             dose_at = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-            # Strictly upcoming medication doses (from now onwards today)
-            if dose_at >= now:
+            if dose_at < now and (dose_at + timedelta(days=1)) <= horizon:
+                dose_at = dose_at + timedelta(days=1)
+            # Strictly upcoming medication doses on that day or within horizon
+            if dose_at >= now and (dose_at.date() == today or dose_at <= horizon):
                 doses.append((dose_at, m))
-        for dose_at, m in sorted(doses, key=lambda d: d[0])[:3]:
+
+        for dose_at, m in sorted(doses, key=lambda d: d[0])[:5]:
             label = _fmt_time(dose_at)
             dosage_str = f" ({m.dosage})" if getattr(m, "dosage", None) else ""
             add(f"Take {m.name}{dosage_str} at {label}", "medication", 15, "Medications", "medication")
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"[HURRY] Medication fetch error: {e}")
 
-    # 5. TODAY'S CALENDAR EVENTS
+    # 5. TODAY'S & UPCOMING CALENDAR EVENTS
     try:
         events = list((await db.execute(
             select(CalendarEvent).where(CalendarEvent.user_id == user.id)
         )).scalars().all())
         for ev in events:
             start = getattr(ev, "date", None)
-            if start and start.date() == today:
+            if start and (start.date() == today or (now <= start <= horizon)):
                 add(f"{ev.title} at {_fmt_time(start)}", "calendar", 25, "Schedule", "event")
     except Exception:
         pass
@@ -573,6 +604,41 @@ async def get_hurry_checklist(
 
     # 7. TIME OF DAY DEPARTURE ESSENTIALS
     add(tod_tip, "time_of_day", 50, "Departure Guide", "wb_sunny")
+
+    # 8. MONTHLY BUDGET SUMMARY (Shown separately in Hurry Mode)
+    budget_data = None
+    try:
+        month_key = now.strftime("%Y-%m")
+        month_start = datetime(now.year, now.month, 1)
+        b_result = await db.execute(
+            select(MonthlyBudget).where(
+                MonthlyBudget.user_id == user.id,
+                MonthlyBudget.month == month_key,
+            )
+        )
+        user_budgets = b_result.scalars().all()
+        if user_budgets:
+            total_budget = sum(b.amount for b in user_budgets)
+            e_result = await db.execute(
+                select(Expense).where(
+                    Expense.user_id == user.id,
+                    Expense.date >= month_start,
+                )
+            )
+            user_expenses = e_result.scalars().all()
+            total_spent = sum(e.amount for e in user_expenses)
+            remaining = total_budget - total_spent
+            budget_data = {
+                "month": now.strftime("%B %Y"),
+                "month_key": month_key,
+                "total_budget": round(total_budget, 2),
+                "total_spent": round(total_spent, 2),
+                "remaining": round(remaining, 2),
+                "is_over": total_spent > total_budget,
+                "percentage_used": round(total_spent / total_budget * 100, 1) if total_budget > 0 else 0.0,
+            }
+    except Exception as e:
+        logger.debug(f"[HURRY] Budget query error: {e}")
 
     # Sort items by priority
     items.sort(key=lambda i: i["priority"])
@@ -619,6 +685,7 @@ async def get_hurry_checklist(
             "tip": tod_tip,
             "time_str": _fmt_time(now),
         },
+        "budget": budget_data,
         "spoken_summary": spoken_summary,
         "generated_at": now.isoformat(),
     }

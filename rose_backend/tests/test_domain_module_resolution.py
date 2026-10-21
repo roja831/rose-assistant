@@ -30,12 +30,11 @@ def _dispatched_modules() -> set[str]:
     """Read the module names `process_actions` actually branches on."""
     import pathlib
     src = pathlib.Path("core/services/domain_services.py").read_text(encoding="utf-8")
-    body = src[src.index("async def process_actions"):]
-    # Stop at the next top-level definition so we only read the dispatcher.
-    nxt = body.find("\nasync def ", 10)
-    if nxt != -1:
-        body = body[:nxt]
-    return set(re.findall(r'(?:if|elif) module == "([a-z_]+)"', body))
+    modules = set(re.findall(r'(?:if|elif) module == "([a-z_]+)"', src))
+    handlers_match = re.search(r'handlers\s*=\s*\{([^}]+)\}', src)
+    if handlers_match:
+        modules.update(re.findall(r'"([a-z_]+)"\s*:', handlers_match.group(1)))
+    return modules
 
 
 def test_known_modules_match_the_real_dispatcher():

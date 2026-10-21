@@ -25,6 +25,7 @@ class _HurryModeScreenState extends ConsumerState<HurryModeScreen>
   List<Map<String, dynamic>> _items = [];
   Map<String, dynamic>? _weather;
   Map<String, dynamic>? _timeOfDay;
+  Map<String, dynamic>? _budget;
   String? _spokenSummary;
   final Set<String> _checkedItemIds = {};
 
@@ -114,6 +115,9 @@ class _HurryModeScreenState extends ConsumerState<HurryModeScreen>
       final todData = res.data['time_of_day'] != null
           ? Map<String, dynamic>.from(res.data['time_of_day'])
           : null;
+      final budgetData = res.data['budget'] != null
+          ? Map<String, dynamic>.from(res.data['budget'])
+          : null;
       final spoken = res.data['spoken_summary'] as String?;
 
       if (!mounted) return;
@@ -122,6 +126,7 @@ class _HurryModeScreenState extends ConsumerState<HurryModeScreen>
         _items = rawItems;
         _weather = weatherData;
         _timeOfDay = todData;
+        _budget = budgetData;
         _spokenSummary = spoken;
         _isLoading = false;
       });
@@ -390,6 +395,12 @@ class _HurryModeScreenState extends ConsumerState<HurryModeScreen>
             const SizedBox(height: 16),
           ],
 
+          // ── 2b. Monthly Budget Card ─────────────────────────────────────────
+          if (_budget != null) ...[
+            _buildMonthlyBudgetCard(context),
+            const SizedBox(height: 16),
+          ],
+
           // ── 3. Voice Briefing Status & Controls ───────────────────────────
           _buildVoiceBriefingBar(context),
           const SizedBox(height: 20),
@@ -608,6 +619,139 @@ class _HurryModeScreenState extends ConsumerState<HurryModeScreen>
         ],
       ],
     );
+  }
+
+  // ── Helper: Dedicated Monthly Budget Card ─────────────────────────────────
+  Widget _buildMonthlyBudgetCard(BuildContext context) {
+    if (_budget == null) return const SizedBox.shrink();
+    final monthStr = _budget!['month'] as String? ?? 'Monthly Budget';
+    final totalBudget = (_budget!['total_budget'] as num?)?.toDouble() ?? 0.0;
+    final totalSpent = (_budget!['total_spent'] as num?)?.toDouble() ?? 0.0;
+    final remaining = (_budget!['remaining'] as num?)?.toDouble() ?? 0.0;
+    final isOver = _budget!['is_over'] == true;
+    final pctUsed = ((_budget!['percentage_used'] as num?)?.toDouble() ?? 0.0) / 100.0;
+
+    final barColor = isOver
+        ? AppColors.error
+        : (pctUsed > 0.8 ? const Color(0xFFFFB347) : const Color(0xFF00C9A7));
+
+    return GlassCard(
+      padding: const EdgeInsets.all(16),
+      borderColor: barColor.withValues(alpha: 0.4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: barColor.withValues(alpha: 0.15),
+                      border: Border.all(color: barColor.withValues(alpha: 0.4), width: 1.5),
+                    ),
+                    child: Icon(
+                      Icons.account_balance_wallet_rounded,
+                      size: 18,
+                      color: barColor,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Monthly Budget',
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                      ),
+                      Text(
+                        monthStr,
+                        style: const TextStyle(fontSize: 11, color: Colors.white54),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: barColor.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  isOver ? 'OVER BUDGET' : '${(pctUsed * 100).toStringAsFixed(0)}% USED',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.bold,
+                    color: barColor,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Budget', style: TextStyle(fontSize: 11, color: Colors.white54)),
+                  const SizedBox(height: 2),
+                  Text(
+                    '₹${totalBudget.toStringAsFixed(0)}',
+                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.white),
+                  ),
+                ],
+              ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  const Text('Spent', style: TextStyle(fontSize: 11, color: Colors.white54)),
+                  const SizedBox(height: 2),
+                  Text(
+                    '₹${totalSpent.toStringAsFixed(0)}',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: barColor),
+                  ),
+                ],
+              ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(isOver ? 'Over' : 'Remaining', style: const TextStyle(fontSize: 11, color: Colors.white54)),
+                  const SizedBox(height: 2),
+                  Text(
+                    '₹${remaining.abs().toStringAsFixed(0)}',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.bold,
+                      color: isOver ? AppColors.error : const Color(0xFF00C9A7),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: LinearProgressIndicator(
+              value: pctUsed.clamp(0.0, 1.0),
+              color: barColor,
+              backgroundColor: Colors.white10,
+              minHeight: 6,
+            ),
+          ),
+        ],
+      ),
+    ).animate().fadeIn(duration: 250.ms).slideY(begin: 0.05);
   }
 
   // ── Helper: Weather Hero Card with Recommendations ────────────────────────

@@ -62,6 +62,8 @@ class BudgetVsActual {
   final String category;
   final double budget, actual, remaining, percentageUsed;
   final bool overBudget;
+  final double dailyBudget;
+  final double todayActual;
 
   const BudgetVsActual({
     required this.category,
@@ -70,6 +72,8 @@ class BudgetVsActual {
     required this.remaining,
     required this.percentageUsed,
     required this.overBudget,
+    this.dailyBudget = 0.0,
+    this.todayActual = 0.0,
   });
 
   factory BudgetVsActual.fromJson(Map<String, dynamic> j) => BudgetVsActual(
@@ -79,6 +83,8 @@ class BudgetVsActual {
     remaining: (j['remaining'] as num).toDouble(),
     percentageUsed: (j['percentage_used'] as num).toDouble(),
     overBudget: j['over_budget'] ?? false,
+    dailyBudget: (j['daily_budget'] as num?)?.toDouble() ?? 0.0,
+    todayActual: (j['today_actual'] as num?)?.toDouble() ?? 0.0,
   );
 }
 
@@ -752,6 +758,42 @@ class _ExpensesScreenState extends ConsumerState<ExpensesScreen> {
                         minHeight: 8,
                       ),
                     ),
+                    if (b.dailyBudget > 0) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.05),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.white12),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Row(
+                              children: [
+                                const Icon(Icons.today_rounded, size: 14, color: Color(0xFF4ECDC4)),
+                                const SizedBox(width: 6),
+                                Text(
+                                  'Daily Budget: \u20b9${b.dailyBudget.toStringAsFixed(0)} / day',
+                                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Colors.white70),
+                                ),
+                              ],
+                            ),
+                            Text(
+                              'Today: \u20b9${b.todayActual.toStringAsFixed(0)}',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                color: (b.dailyBudget > 0 && b.todayActual > b.dailyBudget)
+                                    ? AppColors.error
+                                    : const Color(0xFF00B894),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               );

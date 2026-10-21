@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_tts/flutter_tts.dart';
+import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/network/api_service.dart';
@@ -36,8 +37,6 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
   bool _isLoading = true;
   String _speechScript = '';
   bool _isSpeaking = false;
-  bool _isMuted = false;
-  bool _isSpeakerOn = true;
 
   List<Map<String, dynamic>> _items = [];
 
@@ -171,6 +170,9 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
   void _endCall() async {
     try {
       await _tts.stop();
+    } catch (_) {}
+    try {
+      await FlutterCallkitIncoming.endAllCalls();
     } catch (_) {}
     if (mounted) {
       if (context.canPop()) {
@@ -688,58 +690,44 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
                       ),
                     ),
                   ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    children: [
-                      // Mute Button
-                      _CallActionButton(
-                        icon: _isMuted
-                            ? Icons.mic_off_rounded
-                            : Icons.mic_rounded,
-                        label: _isMuted ? 'Unmute' : 'Mute',
-                        isActive: _isMuted,
-                        onTap: () {
-                          setState(() => _isMuted = !_isMuted);
-                        },
-                      ),
-
-                      // End Call Button
-                      GestureDetector(
-                        onTap: _endCall,
-                        child: Container(
-                          width: 68,
-                          height: 68,
-                          decoration: const BoxDecoration(
-                            color: Color(0xFFEF4444),
-                            shape: BoxShape.circle,
-                            boxShadow: [
-                              BoxShadow(
-                                color: Color(0x66EF4444),
-                                blurRadius: 18,
-                                spreadRadius: 4,
-                              ),
-                            ],
-                          ),
-                          child: const Icon(
-                            Icons.call_end_rounded,
-                            color: Colors.white,
-                            size: 32,
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        GestureDetector(
+                          onTap: _endCall,
+                          child: Container(
+                            width: 72,
+                            height: 72,
+                            decoration: const BoxDecoration(
+                              color: Color(0xFFEF4444),
+                              shape: BoxShape.circle,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Color(0x66EF4444),
+                                  blurRadius: 18,
+                                  spreadRadius: 4,
+                                ),
+                              ],
+                            ),
+                            child: const Icon(
+                              Icons.call_end_rounded,
+                              color: Colors.white,
+                              size: 36,
+                            ),
                           ),
                         ),
-                      ),
-
-                      // Speaker Button
-                      _CallActionButton(
-                        icon: _isSpeakerOn
-                            ? Icons.volume_up_rounded
-                            : Icons.volume_down_rounded,
-                        label: 'Speaker',
-                        isActive: _isSpeakerOn,
-                        onTap: () {
-                          setState(() => _isSpeakerOn = !_isSpeakerOn);
-                        },
-                      ),
-                    ],
+                        const SizedBox(height: 8),
+                        const Text(
+                          'End Call',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ],
@@ -751,51 +739,3 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
   }
 }
 
-class _CallActionButton extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final bool isActive;
-  final VoidCallback onTap;
-
-  const _CallActionButton({
-    required this.icon,
-    required this.label,
-    required this.isActive,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 50,
-            height: 50,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: isActive
-                  ? Colors.white.withOpacity(0.2)
-                  : Colors.white.withOpacity(0.08),
-            ),
-            child: Icon(
-              icon,
-              color: Colors.white,
-              size: 24,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            label,
-            style: const TextStyle(
-              color: Colors.white70,
-              fontSize: 12,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}

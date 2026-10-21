@@ -112,6 +112,19 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         ),
       ),
 
+      // Interactive Checklist Call (Check-in or Reminder)
+      GoRoute(
+        path: '/call/checklist',
+        builder: (_, state) {
+          final extra = state.extra as Map<String, dynamic>?;
+          return ChecklistCallScreen(
+            callType: extra?['call_type'] as String? ?? 'check_in',
+            title: extra?['title'] as String? ?? 'ROSE Daily Check-in',
+            itemId: extra?['item_id'] as String?,
+          );
+        },
+      ),
+
       // Voice call
       GoRoute(
         path: '/call/:conversationId',
@@ -133,17 +146,6 @@ final appRouterProvider = Provider<GoRouter>((ref) {
             isBriefing: extra?['briefing'] == true,
             callType: extra?['call_type'] as String? ??
                 (extra?['briefing'] == true ? 'check_in' : 'reminder'),
-            itemId: extra?['item_id'] as String?,
-          );
-        },
-      ),
-      GoRoute(
-        path: '/call/checklist',
-        builder: (_, state) {
-          final extra = state.extra as Map<String, dynamic>?;
-          return ChecklistCallScreen(
-            callType: extra?['call_type'] as String? ?? 'check_in',
-            title: extra?['title'] as String? ?? 'ROSE Daily Check-in',
             itemId: extra?['item_id'] as String?,
           );
         },

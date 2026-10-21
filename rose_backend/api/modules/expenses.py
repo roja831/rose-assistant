@@ -1,6 +1,7 @@
 """Expenses API module."""
 import uuid
 import re
+import calendar
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -375,11 +376,17 @@ async def get_expense_analytics(
         if key in monthly_totals:
             monthly_totals[key] = round(monthly_totals[key] + e.amount, 2)
             
-    # Category breakdown for this month
+    # Days in current month for daily budget computation
+    days_in_month = calendar.monthrange(now.year, now.month)[1]
+
+    # Category breakdown for this month and today
     category_breakdown = {}
+    today_breakdown = {}
     for e in all_expenses:
         if e.date >= month_start:
             category_breakdown[e.category] = round(category_breakdown.get(e.category, 0.0) + e.amount, 2)
+        if e.date >= today_start:
+            today_breakdown[e.category] = round(today_breakdown.get(e.category, 0.0) + e.amount, 2)
             
     # Budget vs Actual for this month
     b_result = await db.execute(select(MonthlyBudget).where(MonthlyBudget.user_id == user.id, MonthlyBudget.month == month_key))
@@ -389,16 +396,21 @@ async def get_expense_analytics(
     for b in budgets:
         if b.category == "All":
             actual = sum(e.amount for e in all_expenses if e.date >= month_start)
+            today_actual = sum(e.amount for e in all_expenses if e.date >= today_start)
         else:
             actual = category_breakdown.get(b.category, 0.0)
+            today_actual = today_breakdown.get(b.category, 0.0)
         pct = round(actual / b.amount * 100, 1) if b.amount > 0 else 0.0
+        daily_budget = round(b.amount / days_in_month, 2) if days_in_month > 0 else 0.0
         budget_vs_actual.append({
             "category": b.category,
             "budget": b.amount,
             "actual": round(actual, 2),
             "remaining": round(b.amount - actual, 2),
             "percentage_used": pct,
-            "over_budget": actual > b.amount
+            "over_budget": actual > b.amount,
+            "daily_budget": daily_budget,
+            "today_actual": round(today_actual, 2),
         })
         
     return {
@@ -406,6 +418,7 @@ async def get_expense_analytics(
         "monthly_totals": monthly_totals,
         "category_breakdown": category_breakdown,
         "budget_vs_actual": budget_vs_actual,
+        "days_in_month": days_in_month,
         "month": month_key
     }
 
