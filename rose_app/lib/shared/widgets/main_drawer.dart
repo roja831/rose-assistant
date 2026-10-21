@@ -164,6 +164,12 @@ class MainDrawer extends StatelessWidget {
                             color: const Color(0xFF0984E3),
                             onTap: () { Navigator.pop(context); context.push('/contacts'); },
                           ),
+                          _DrawerModuleCard(
+                            icon: Icons.image_search_rounded,
+                            label: 'Search Gallery',
+                            color: const Color(0xFFE056FD),
+                            onTap: () { Navigator.pop(context); context.push('/gallery-search'); },
+                          ),
                           
                           const SizedBox(height: 32),
                           

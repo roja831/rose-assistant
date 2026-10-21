@@ -25,6 +25,7 @@ import '../../features/settings/screens/settings_screen.dart';
 import '../../features/hurry_mode/screens/hurry_mode_screen.dart';
 import '../../features/call/screens/incoming_call_screen.dart';
 import '../../features/call/screens/checklist_call_screen.dart';
+import '../../features/gallery_search/screens/gallery_search_screen.dart';
 import '../../shared/screens/splash_screen.dart';
 
 class RouterNotifier extends ChangeNotifier {
@@ -164,6 +165,7 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       GoRoute(path: '/reminders', builder: (_, __) => const RemindersScreen()),
       GoRoute(path: '/contacts', builder: (_, __) => const ContactsScreen()),
       GoRoute(path: '/hurry', builder: (_, __) => const HurryModeScreen()),
+      GoRoute(path: '/gallery-search', builder: (_, __) => const GallerySearchScreen()),
       GoRoute(path: '/settings', builder: (_, __) => const SettingsScreen()),
     ],
     errorBuilder: (context, state) => Scaffold(
