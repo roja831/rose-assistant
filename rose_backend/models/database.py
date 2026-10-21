@@ -699,5 +699,37 @@ class ConversationCache(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=True, index=True)
 
+
+# ─── Email Assistant (Scheduled Background AI Worker & Action Logs) ───────────
+
+class EmailAssistantSettings(Base):
+    __tablename__ = "email_assistant_settings"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    requires_approval: Mapped[bool] = mapped_column(Boolean, default=False)
+    connected_email: Mapped[str] = mapped_column(String(200), default="connected.user@gmail.com")
+    sync_interval_minutes: Mapped[int] = mapped_column(Integer, default=15)
+    last_synced_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class EmailActionLog(Base):
+    __tablename__ = "email_action_logs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    sender: Mapped[str] = mapped_column(String(200))
+    subject: Mapped[str] = mapped_column(String(400))
+    snippet: Mapped[str] = mapped_column(Text, nullable=True)
+    category: Mapped[str] = mapped_column(String(50), default="Info Only")  # Meeting Request, Action Item, Billing/Invoice, Info Only
+    action_summary: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(30), default="Completed")  # Completed, Pending Approval, Executed, Drafted
+    draft_reply: Mapped[str] = mapped_column(Text, nullable=True)
+    extracted_data: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
     user: Mapped["User"] = relationship(foreign_keys=[user_id])
 

@@ -153,6 +153,12 @@ class MainDrawer extends StatelessWidget {
                           ),
                           const SizedBox(height: 12),
                           _DrawerModuleCard(
+                            icon: Icons.mark_email_unread_rounded,
+                            label: 'Email Assistant',
+                            color: const Color(0xFF00CEC9),
+                            onTap: () { Navigator.pop(context); context.push('/email-assistant'); },
+                          ),
+                          _DrawerModuleCard(
                             icon: Icons.newspaper_rounded,
                             label: 'News',
                             color: const Color(0xFFFF9F43),

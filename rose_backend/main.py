@@ -43,7 +43,7 @@ from api.voice import router as voice_router
 from api.websocket import router as ws_router
 from api.calls_router import router as calls_router
 from api.proactive import router as proactive_router
-from api.modules import tasks, memory, timeline, medications, expenses, shopping, inventory, calendar, bills, news, hurry, location, reminders, reminder_calls, extracted_items, contacts
+from api.modules import tasks, memory, timeline, medications, expenses, shopping, inventory, calendar, bills, news, hurry, location, reminders, reminder_calls, extracted_items, contacts, email_assistant
 from api.modules.call_relay import router as call_relay_router
 from shopping.router import router as shopping_router, v1_router as shopping_v1_router
 from models.database import engine, Base, AsyncSessionLocal, Task
@@ -542,6 +542,26 @@ async def lifespan(app: FastAPI):
             import asyncio as _ai
             _ai.run(_check_birthdays())
 
+        async def _check_email_assistant():
+            from models.database import AsyncSessionLocal, EmailAssistantSettings
+            from api.modules.email_assistant import process_user_inbox_sync
+            from sqlalchemy import select
+            try:
+                async with AsyncSessionLocal() as db:
+                    stmt = select(EmailAssistantSettings).where(EmailAssistantSettings.enabled == True)  # noqa: E712
+                    settings_list = (await db.execute(stmt)).scalars().all()
+                    for s in settings_list:
+                        try:
+                            await process_user_inbox_sync(s.user_id, db)
+                        except Exception as _e:
+                            logger.warning(f"Email assistant sync failed for {s.user_id}: {_e}")
+            except Exception as _e:
+                logger.warning(f"Email assistant worker failed: {_e}")
+
+        def _run_email_assistant_worker():
+            import asyncio as _ai
+            _ai.run(_check_email_assistant())
+
         # Inventory: 6 PM notification
         scheduler.scheduler.add_job(
             _run_inventory_check, "cron", hour=18, minute=0, id="inventory_alert"
@@ -553,6 +573,10 @@ async def lifespan(app: FastAPI):
         # Birthdays: Daily check at 9 AM for tomorrow's birthdays
         scheduler.scheduler.add_job(
             _run_birthday_check, "cron", hour=9, minute=0, id="birthday_alert"
+        )
+        # Email Assistant: periodic inbox check every 15 minutes
+        scheduler.scheduler.add_job(
+            _run_email_assistant_worker, "interval", minutes=15, id="email_assistant_sync"
         )
     yield
     if _scheduler_enabled:
@@ -615,6 +639,7 @@ app.include_router(reminders.router, prefix="/api/modules/reminders", tags=["rem
 app.include_router(reminder_calls.router, prefix="/api/modules/reminder_calls", tags=["reminder_calls"])
 app.include_router(extracted_items.router, prefix="/api/modules/extractions", tags=["extractions"])
 app.include_router(contacts.router, prefix="/api/modules/contacts", tags=["contacts"])
+app.include_router(email_assistant.router, prefix="/api/modules/email-assistant", tags=["email_assistant"])
 app.include_router(call_relay_router, prefix="/api/modules/call-relay", tags=["call_relay"])
 
 # Shopping has its own provider-based service (see shopping/). The older
