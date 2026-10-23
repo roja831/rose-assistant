@@ -34,6 +34,7 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
   Timer? _callTimer;
   int _callSeconds = 0;
 
+  late String _screenTitle;
   bool _isLoading = true;
   String _speechScript = '';
   bool _isSpeaking = false;
@@ -43,6 +44,7 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
   @override
   void initState() {
     super.initState();
+    _screenTitle = widget.title;
 
     _tts = FlutterTts();
     _initTts();
@@ -115,6 +117,9 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
         setState(() {
           _items = fetchedItems;
           _speechScript = data['speech_script'] as String? ?? '';
+          if (data['title'] != null && (data['title'] as String).isNotEmpty) {
+            _screenTitle = data['title'] as String;
+          }
           _isLoading = false;
         });
 
@@ -287,7 +292,7 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            widget.title,
+                            _screenTitle,
                             style: const TextStyle(
                               color: Colors.white,
                               fontSize: 18,
@@ -372,7 +377,9 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
                                     Text(
                                       _isSpeaking
                                           ? 'ROSE is speaking...'
-                                          : 'ROSE Briefing',
+                                          : (widget.callType == 'check_in'
+                                              ? 'ROSE Daily Check-in'
+                                              : 'ROSE Reminder'),
                                       style: TextStyle(
                                         color: _isSpeaking
                                             ? AppColors.rosePink
@@ -429,9 +436,11 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          const Text(
-                            'PENDING ITEMS',
-                            style: TextStyle(
+                          Text(
+                            widget.callType == 'check_in'
+                                ? 'UPCOMING CHECK-IN'
+                                : 'REMINDER ITEMS',
+                            style: const TextStyle(
                               color: Colors.white54,
                               fontSize: 12,
                               fontWeight: FontWeight.bold,

@@ -276,6 +276,44 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        // ── Gallery MediaStore Channel (queries ALL photos in phone gallery) ─────
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rose/gallery")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getAllPhoneGalleryPhotos" -> {
+                        try {
+                            val photoPaths = mutableListOf<String>()
+                            val projection = arrayOf(
+                                android.provider.MediaStore.Images.Media._ID,
+                                android.provider.MediaStore.Images.Media.DATA
+                            )
+                            val cursor = contentResolver.query(
+                                android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                                projection,
+                                null,
+                                null,
+                                "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC"
+                            )
+                            cursor?.use { c ->
+                                val dataIndex = c.getColumnIndex(android.provider.MediaStore.Images.Media.DATA)
+                                while (c.moveToNext()) {
+                                    if (dataIndex != -1) {
+                                        val path = c.getString(dataIndex)
+                                        if (!path.isNullOrBlank() && java.io.File(path).exists()) {
+                                            photoPaths.add(path)
+                                        }
+                                    }
+                                }
+                            }
+                            result.success(photoPaths)
+                        } catch (e: Exception) {
+                            result.error("GALLERY_ERROR", e.message, null)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
         // ── Wake-Word Service Channel ──────────────────────────────────────────
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, WAKEWORD_CHANNEL)
             .setMethodCallHandler { call, result ->

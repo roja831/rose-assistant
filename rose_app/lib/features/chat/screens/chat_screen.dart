@@ -1930,7 +1930,23 @@ class _ImageMessageWidget extends StatelessWidget {
 
   const _ImageMessageWidget({required this.message, required this.isUser, required this.isDark});
 
-  void _showFullScreenImage(BuildContext context, String url) {
+  bool get _isLocalFile {
+    final path = message.fileUrl;
+    if (path == null) return false;
+    if (path.startsWith('http://') || path.startsWith('https://')) return false;
+    try {
+      return File(path).existsSync();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _showFullScreenImage(BuildContext context) {
+    final path = message.fileUrl;
+    if (path == null) return;
+    final isLocal = _isLocalFile;
+    final fullUrl = path.startsWith('http') ? path : '${ApiConstants.baseUrl}$path';
+
     showDialog(
       context: context,
       builder: (_) => Scaffold(
@@ -1939,20 +1955,21 @@ class _ImageMessageWidget extends StatelessWidget {
           backgroundColor: Colors.black,
           iconTheme: const IconThemeData(color: Colors.white),
           actions: [
-            IconButton(
-              icon: const Icon(Icons.download_rounded),
-              onPressed: () async {
-                final uri = Uri.parse(url);
-                if (await canLaunchUrl(uri)) {
-                  await launchUrl(uri, mode: LaunchMode.externalApplication);
-                }
-              },
-            ),
+            if (!isLocal)
+              IconButton(
+                icon: const Icon(Icons.download_rounded),
+                onPressed: () async {
+                  final uri = Uri.parse(fullUrl);
+                  if (await canLaunchUrl(uri)) {
+                    await launchUrl(uri, mode: LaunchMode.externalApplication);
+                  }
+                },
+              ),
           ],
         ),
         body: Center(
           child: InteractiveViewer(
-            child: Image.network(url),
+            child: isLocal ? Image.file(File(path)) : Image.network(fullUrl),
           ),
         ),
       ),
@@ -1965,21 +1982,32 @@ class _ImageMessageWidget extends StatelessWidget {
       return Text('Image not found', style: TextStyle(color: isUser ? Colors.white : (isDark ? Colors.white : Colors.black87)));
     }
     
+    final isLocal = _isLocalFile;
     final fullUrl = message.fileUrl!.startsWith('http') ? message.fileUrl! : '${ApiConstants.baseUrl}${message.fileUrl}';
     
     return GestureDetector(
-      onTap: () => _showFullScreenImage(context, fullUrl),
+      onTap: () => _showFullScreenImage(context),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(12),
-        child: Image.network(
-          fullUrl,
-          width: 200,
-          height: 200,
-          fit: BoxFit.cover,
-          errorBuilder: (context, error, stackTrace) => const SizedBox(
-            width: 200, height: 200, child: Center(child: Icon(Icons.broken_image_rounded, size: 40)),
-          ),
-        ),
+        child: isLocal
+            ? Image.file(
+                File(message.fileUrl!),
+                width: 200,
+                height: 200,
+                fit: BoxFit.cover,
+                errorBuilder: (context, error, stackTrace) => const SizedBox(
+                  width: 200, height: 200, child: Center(child: Icon(Icons.broken_image_rounded, size: 40)),
+                ),
+              )
+            : Image.network(
+                fullUrl,
+                width: 200,
+                height: 200,
+                fit: BoxFit.cover,
+                errorBuilder: (context, error, stackTrace) => const SizedBox(
+                  width: 200, height: 200, child: Center(child: Icon(Icons.broken_image_rounded, size: 40)),
+                ),
+              ),
       ),
     );
   }
@@ -2018,6 +2046,12 @@ class _FileMessageWidget extends StatelessWidget {
               GestureDetector(
                 onTap: () async {
                   if (message.fileUrl != null) {
+                    try {
+                      if (!message.fileUrl!.startsWith('http') && File(message.fileUrl!).existsSync()) {
+                        await OpenFile.open(message.fileUrl!);
+                        return;
+                      }
+                    } catch (_) {}
                     final fullUrl = message.fileUrl!.startsWith('http') 
                         ? message.fileUrl! 
                         : '${ApiConstants.baseUrl}${message.fileUrl}';

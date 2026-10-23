@@ -132,11 +132,19 @@ async def build_system_prompt(
     )
     bills = bills_result.scalars().all()
 
-    from models.database import Habit, ExtractedItem, ReminderCall
+    from models.database import Habit, ExtractedItem, ReminderCall, EmailActionLog
     habits_result = await db.execute(
         select(Habit).where(Habit.user_id == user.id).limit(10)
     )
     habits = habits_result.scalars().all()
+
+    emails_result = await db.execute(
+        select(EmailActionLog)
+        .where(EmailActionLog.user_id == user.id)
+        .order_by(EmailActionLog.created_at.desc())
+        .limit(10)
+    )
+    email_logs = emails_result.scalars().all()
 
     reminder_calls_result = await db.execute(
         select(ReminderCall)
@@ -222,6 +230,22 @@ async def build_system_prompt(
         for e in recent_extractions
     ]
 
+    email_lines = []
+    for e in email_logs:
+        task_info = ""
+        if isinstance(e.extracted_data, dict):
+            if e.extracted_data.get("task_title"):
+                task_info = f" | Work/Task: {e.extracted_data['task_title']}"
+            elif e.extracted_data.get("work_type"):
+                task_info = f" | Work Needed: {e.extracted_data['work_type']}"
+        deliverable_info = ""
+        if e.draft_reply and len(e.draft_reply) > 40:
+            preview = e.draft_reply[:120].replace("\n", " ").strip()
+            deliverable_info = f" | AI Deliverable Completed: '{preview}...'"
+        email_lines.append(
+            f"  - [{e.category.upper()} | Status: {e.status}] From: {e.sender} | Subject: {e.subject} | Summary: {e.action_summary}{task_info}{deliverable_info}"
+        )
+
     ai_name = user.ai_name or "Rose"
     user_name = user.user_nickname or user.full_name or "there"
     capabilities = _build_capabilities(ai_name)
@@ -264,6 +288,7 @@ async def build_system_prompt(
 
     memory_block = "\n".join(memory_lines) if memory_lines else "  (none yet — still getting to know them)"
     task_block = "\n".join(task_lines) if task_lines else "  (none yet)"
+    email_block = "\n".join(email_lines) if email_lines else "  (none yet)"
     med_block = "\n".join(med_lines) if med_lines else "  (none yet)"
     expense_block = "\n".join(expense_lines) if expense_lines else "  (none yet)"
     calendar_block = "\n".join(calendar_lines) if calendar_lines else "  (none yet)"
@@ -318,6 +343,16 @@ You are an AI personal assistant built for {user_name}. You know exactly what yo
 
 ━━━ ACTIVE TASKS (only those the user has actually asked you to remember) ━━━
 {task_block}
+
+━━━ RECENT INBOX EMAILS & WORK DELIVERABLES ━━━
+{email_block}
+
+EMAIL & INBOX AWARENESS (CRITICAL RULE):
+- You have live, real-time awareness of {user_name}'s synced inbox emails and action deliverables above!
+- When {user_name} asks for upcoming tasks, work to be done, or emails:
+  Mention relevant tasks and proactively inform them if an email for doing that work was received!
+  E.g. If an email asked to create a documentary on proactive AI, say:
+  "You received an email from Roja Sebastian asking to create a documentary on proactive AI. I have already analyzed it and prepared the complete production blueprint and script for you in your Email Assistant!"
 
 ━━━ HABITS ━━━
 {habit_block}

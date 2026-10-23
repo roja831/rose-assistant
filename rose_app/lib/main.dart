@@ -94,30 +94,28 @@ class _RoseAppState extends ConsumerState<RoseApp> {
     // on-device monitor can actually run.
     ProactiveEventBus.instance.stream.listen((event) {
       if (event['type'] == 'voice_call_request') {
-        // "call me now" or briefing/reminder call accepted → open the appropriate call screen.
+        // Attended incoming reminder or check-in call → open interactive checklist screen.
         ref.read(wakeWordAllowedProvider.notifier).state = false;
         final isBriefing = event['briefing'] == true;
         final callType = (event['call_type'] as String?) ??
             (isBriefing ? 'check_in' : 'reminder');
         final title = (event['title'] as String?) ??
             (isBriefing ? 'ROSE Daily Check-in' : 'ROSE Reminder');
-        final itemId = event['item_id'] as String?;
+        final itemId = (event['item_id'] ??
+            event['med_id'] ??
+            event['medication_id'] ??
+            event['task_id'] ??
+            event['event_id']) as String?;
 
-        if (callType == 'voice_call') {
-          ref.read(appRouterProvider).push(
-            '/call/main',
-            extra: isBriefing ? {'briefing': true} : null,
-          );
-        } else {
-          ref.read(appRouterProvider).push(
-            '/call/checklist',
-            extra: {
-              'call_type': callType,
-              'title': title,
-              'item_id': itemId,
-            },
-          );
-        }
+        final resolvedCallType = (callType == 'check_in' || isBriefing) ? 'check_in' : 'reminder';
+        ref.read(appRouterProvider).push(
+          '/call/checklist',
+          extra: {
+            'call_type': resolvedCallType,
+            'title': title,
+            'item_id': itemId,
+          },
+        );
       } else if (event['type'] == 'flutter_incoming_call') {
         ref.read(wakeWordAllowedProvider.notifier).state = false;
         ref.read(appRouterProvider).push(
@@ -462,26 +460,24 @@ class _RoseAppState extends ConsumerState<RoseApp> {
             (isBriefing ? 'check_in' : 'reminder');
         final title = (extra?['title'] as String?) ??
             (isBriefing ? 'ROSE Daily Check-in' : 'ROSE Reminder');
-        final itemId = extra?['item_id'] as String?;
+        final itemId = (extra?['item_id'] ??
+            extra?['med_id'] ??
+            extra?['medication_id'] ??
+            extra?['task_id'] ??
+            extra?['event_id']) as String?;
 
         ref.read(wakeWordAllowedProvider.notifier).state = false;
         final router = ref.read(appRouterProvider);
 
-        if (callType == 'voice_call') {
-          router.push(
-            '/call/main',
-            extra: isBriefing ? {'briefing': true} : null,
-          );
-        } else {
-          router.push(
-            '/call/checklist',
-            extra: {
-              'call_type': callType,
-              'title': title,
-              'item_id': itemId,
-            },
-          );
-        }
+        final resolvedCallType = (callType == 'check_in' || isBriefing) ? 'check_in' : 'reminder';
+        router.push(
+          '/call/checklist',
+          extra: {
+            'call_type': resolvedCallType,
+            'title': title,
+            'item_id': itemId,
+          },
+        );
       } else if (event is CallEventActionCallDecline) {
         // User declined — nothing to do
       }

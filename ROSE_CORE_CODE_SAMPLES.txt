@@ -1,0 +1,470 @@
+================================================================================
+ROSE (Reactive Omniscient Smart Experience)
+CORE AI BRAIN & SYSTEM ARCHITECTURE SOURCE CODES
+================================================================================
+
+1. FILE: rose_backend/app/intelligence/orchestrator.py
+--------------------------------------------------------------------------------
+"""
+ROSE Intelligence Orchestrator — the single entry point for semantic understanding.
+
+Pipeline:
+    User message
+        -> FAST PATH CHECK: is it clearly conversational? → return CHAT instantly
+        -> context_builder (history + memories)
+        -> semantic_extractor (LangExtract + Ollama)
+        -> canonical (typed understanding)
+        -> action_planner (resolve + normalize)
+        -> returns list of action plans for chat.py to execute
+"""
+import asyncio
+import re
+from loguru import logger
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+from zoneinfo import ZoneInfo
+
+try:
+    from .semantic_extractor import extract_semantics
+    from .canonical import build_canonical
+    from .context_builder import build_context
+    from .action_planner import create_action_plan
+    from .embedding_gemma import embedding_classifier
+except (ImportError, ValueError):
+    from app.intelligence.semantic_extractor import extract_semantics
+    from app.intelligence.canonical import build_canonical
+    from app.intelligence.context_builder import build_context
+    from app.intelligence.action_planner import create_action_plan
+    from app.intelligence.embedding_gemma import embedding_classifier
+
+_MODULE_KEYWORDS = re.compile(
+    r"\b("
+    r"task|tasks|assignment|assignments|project|projects|deadline|deadlines|submit|submission|hand.?in|"
+    r"complete|completed|completion|finish|finished|done|mark|marked|due|task\s+name|task\s+title|"
+    r"tablet|pill|medicine|medication|dose|dosage|mg|ml|capsule|syrup|paracetamol|aspirin|ibuprofen|metformin|insulin|"
+    r"bill|pay|paid|payment|due|electricity|rent|emi|loan|subscription|recharge|"
+    r"spent|bought|expense|cost|price|budget|rupee|rupees|dollar|rs\.|inr|₹|cash|"
+    r"shop|buy|order|amazon|flipkart|purchase|cart|"
+    r"rice|sugar|milk|oil|dal|flour|biscuit|biscuits|grocery|groceries|stock|finished|ran.?out|empty|low|restock|inventory|"
+    r"wedding|birthday|anniversary|appointment|event|meeting|cancel|"
+    r"remind|reminder|alert|notify|notification|alarm|"
+    r"remember|save|note|preference|fact|habit|"
+    r"call|whatsapp|sms|message|email|send|contact|"
+    r"open|launch|start|app|youtube|spotify|maps|"
+    r"routine|habit|usually|wake\s*up|sleep|coffee|tea|breakfast|lunch|dinner|gym|workout|exercise|walk|jog|timeline|schedule|agenda"
+    r")\b",
+    re.IGNORECASE,
+)
+
+async def orchestrate(
+    message: str,
+    user_id: str,
+    conversation_history: list[dict] = None,
+    time_anchor: datetime = None,
+    user_location: str = None,
+    db_session = None,
+) -> dict:
+    """Main Orchestrator Entry Point."""
+    if conversation_history is None:
+        conversation_history = []
+    if time_anchor is None:
+        time_anchor = datetime.now(timezone.utc)
+
+    # 1. Quick Conversational Fast-Path Check
+    word_count = len(message.strip().split())
+    has_module_kw = bool(_MODULE_KEYWORDS.search(message))
+
+    if word_count <= 4 and not has_module_kw:
+        logger.info(f"[ORCHESTRATOR] Fast-path conversational: '{message}'")
+        return {
+            "intent": "chat",
+            "actions": [],
+            "canonical": None,
+            "fast_path": True,
+        }
+
+    # 2. Stage-1 Neural Gemma Intent Classification
+    intent_guess = "chat"
+    try:
+        if embedding_classifier:
+            pred = embedding_classifier.predict(message)
+            intent_guess = pred.get("intent", "chat")
+            logger.info(f"[STAGE-1 GEMMA] intent={intent_guess} for: '{message}'")
+    except Exception as e:
+        logger.warning(f"[ORCHESTRATOR] Gemma classifier failed: {e}")
+
+    # 3. Context Construction
+    ctx = await build_context(user_id, conversation_history, db_session)
+
+    # 4. Semantic Extraction
+    semantics = await extract_semantics(message, ctx, time_anchor)
+
+    # 5. Canonical Model Mapping
+    canonical = build_canonical(semantics, message, time_anchor)
+
+    # 6. Action Plan Generation
+    actions = create_action_plan(canonical, user_id, time_anchor)
+
+    return {
+        "intent": intent_guess,
+        "actions": actions,
+        "canonical": canonical,
+        "fast_path": False,
+    }
+
+
+2. FILE: rose_backend/core/llm/provider_router.py
+--------------------------------------------------------------------------------
+"""
+ROSE Hybrid AI Provider Router - Cloud-first (Groq/Grok/Ollama-Cloud) with Local Fallback
+"""
+from __future__ import annotations
+import asyncio
+import json
+import os
+import re
+import time
+from typing import AsyncIterator
+import httpx
+from loguru import logger
+
+GROQ_BASE = "https://api.groq.com/openai/v1"
+GROQ_CHAT_URL = f"{GROQ_BASE}/chat/completions"
+
+class HybridLLMClient:
+    """Routes LLM chat requests across Groq Cloud and local Ollama with zero latency drop."""
+
+    def __init__(self):
+        self.groq_api_key = os.environ.get("GROQ_API_KEY", "").strip()
+        self.local_ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+
+    async def chat(
+        self,
+        messages: list[dict[str, str]],
+        system: str | None = None,
+        task_category: str = "chat",
+    ) -> str:
+        """Non-streaming chat generation with cloud -> local fallback."""
+        if self.groq_api_key:
+            try:
+                return await self._call_groq(messages, system)
+            except Exception as e:
+                logger.warning(f"[ROUTER] Groq failed, falling back to local Ollama: {e}")
+
+        return await self._call_local_ollama(messages, system)
+
+    async def _call_groq(self, messages: list[dict[str, str]], system: str | None) -> str:
+        headers = {
+            "Authorization": f"Bearer {self.groq_api_key}",
+            "Content-Type": "application/json",
+        }
+        payload_messages = []
+        if system:
+            payload_messages.append({"role": "system", "content": system})
+        payload_messages.extend(messages)
+
+        payload = {
+            "model": "llama-3.3-70b-versatile",
+            "messages": payload_messages,
+            "temperature": 0.3,
+            "max_tokens": 1024,
+        }
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(GROQ_CHAT_URL, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return data["choices"][0]["message"]["content"]
+
+    async def _call_local_ollama(self, messages: list[dict[str, str]], system: str | None) -> str:
+        payload_messages = []
+        if system:
+            payload_messages.append({"role": "system", "content": system})
+        payload_messages.extend(messages)
+
+        payload = {
+            "model": "qwen2.5:7b",
+            "messages": payload_messages,
+            "stream": False,
+        }
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(f"{self.local_ollama_url}/api/chat", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return data["message"]["content"]
+
+
+3. FILE: rose_backend/core/services/domain_services.py
+--------------------------------------------------------------------------------
+"""
+Domain Services Engine — Core Database Execution for Tasks, Medications, Expenses, Bills, Calendar
+"""
+import uuid
+from datetime import datetime, timedelta, timezone
+from loguru import logger
+from sqlalchemy import select, desc
+from sqlalchemy.ext.asyncio import AsyncSession
+from models.database import User, Task, Expense, Bill, Medication, CalendarEvent
+
+async def process_task(action: str, entities: dict, user_id: str, db: AsyncSession) -> dict:
+    title = entities.get("task_name") or entities.get("title") or ""
+
+    if action == "create":
+        due_date = entities.get("deadline") or entities.get("due_date")
+        task = Task(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            title=title,
+            priority=entities.get("priority", "medium"),
+            status="pending",
+            deadline=due_date,
+        )
+        db.add(task)
+        await db.commit()
+        return {"status": "success", "message": f"Created task '{title}'", "data": {"id": task.id, "title": title}}
+
+    elif action == "read":
+        stmt = select(Task).where(Task.user_id == user_id, Task.status == "pending")
+        if title:
+            stmt = stmt.where(Task.title.ilike(f"%{title}%"))
+        tasks = (await db.execute(stmt)).scalars().all()
+        return {
+            "status": "success",
+            "data": [{"id": t.id, "title": t.title, "deadline": t.deadline.isoformat() if t.deadline else None} for t in tasks]
+        }
+
+    elif action == "complete":
+        stmt = select(Task).where(Task.user_id == user_id, Task.status == "pending")
+        if title and title.lower() not in ["that", "it", "this"]:
+            stmt = stmt.where(Task.title.ilike(f"%{title}%"))
+        stmt = stmt.order_by(desc(Task.created_at))
+        task = (await db.execute(stmt)).scalars().first()
+
+        if task:
+            task.status = "completed"
+            task.completed_at = datetime.utcnow()
+            await db.commit()
+            return {"status": "success", "message": f"Completed task '{task.title}'"}
+        return {"status": "not_found", "message": f"No task found matching '{title}'"}
+
+    return {"status": "error", "message": f"Unknown action '{action}'"}
+
+
+4. FILE: rose_backend/models/database.py
+--------------------------------------------------------------------------------
+"""
+SQLAlchemy Authoritative Async Database Models
+"""
+import os
+from datetime import datetime, timezone
+from sqlalchemy import String, Text, Float, Integer, Boolean, DateTime, ForeignKey, JSON
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+DATABASE_URL = os.environ.get("ROSE_DATABASE_URL", "sqlite+aiosqlite:///./rose.db")
+engine = create_async_engine(DATABASE_URL, echo=False)
+AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+class Base(DeclarativeBase):
+    pass
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    username: Mapped[str] = mapped_column(String(50), unique=True, index=True)
+    email: Mapped[str] = mapped_column(String(200), unique=True, index=True)
+    hashed_password: Mapped[str] = mapped_column(String)
+    ai_name: Mapped[str] = mapped_column(String(50), default="Rose")
+    voice_id: Mapped[str] = mapped_column(String(50), default="kokoro_en_us_1")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+class Task(Base):
+    __tablename__ = "tasks"
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(500))
+    priority: Mapped[str] = mapped_column(String(20), default="medium")
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    deadline: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
+    completed_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+
+
+5. FILE: rose_app/lib/features/chat/screens/chat_screen.dart
+--------------------------------------------------------------------------------
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:speech_to_text/speech_to_text.dart';
+import '../../../shared/widgets/glass_widgets.dart';
+import '../providers/chat_provider.dart';
+
+class ChatScreen extends ConsumerStatefulWidget {
+  final String conversationId;
+  const ChatScreen({super.key, required this.conversationId});
+
+  @override
+  ConsumerState<ChatScreen> createState() => _ChatScreenState();
+}
+
+class _ChatScreenState extends ConsumerState<ChatScreen> {
+  final _textController = TextEditingController();
+  final _scrollController = ScrollController();
+  final _speech = SpeechToText();
+  bool _isListening = false;
+
+  void _sendMessage() {
+    final text = _textController.text.trim();
+    if (text.isEmpty) return;
+    _textController.clear();
+    ref.read(chatProvider(widget.conversationId).notifier).sendMessage(text);
+  }
+
+  void _toggleSpeech() async {
+    if (_isListening) {
+      await _speech.stop();
+      setState(() => _isListening = false);
+    } else {
+      final available = await _speech.initialize();
+      if (available) {
+        setState(() => _isListening = true);
+        _speech.listen(onResult: (result) {
+          setState(() {
+            _textController.text = result.recognizedWords;
+          });
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final messages = ref.watch(chatProvider(widget.conversationId));
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('ROSE AI Chat')),
+      body: Column(
+        children: [
+          Expanded(
+            child: ListView.builder(
+              controller: _scrollController,
+              itemCount: messages.length,
+              itemBuilder: (context, index) {
+                final msg = messages[index];
+                final isUser = msg.role == 'user';
+                return Align(
+                  alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
+                  child: GlassCard(
+                    padding: const EdgeInsets.all(12),
+                    margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                    child: Text(msg.content, style: const TextStyle(color: Colors.white)),
+                  ),
+                );
+              },
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(8.0),
+            child: Row(
+              children: [
+                IconButton(
+                  icon: Icon(_isListening ? Icons.mic_off : Icons.mic, color: Colors.cyan),
+                  onPressed: _toggleSpeech,
+                ),
+                Expanded(
+                  child: TextField(
+                    controller: _textController,
+                    decoration: const InputDecoration(hintText: 'Ask ROSE anything...'),
+                    onSubmitted: (_) => _sendMessage(),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.send_rounded, color: Colors.cyan),
+                  onPressed: _sendMessage,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+
+6. FILE: rose_app/android/app/src/main/kotlin/com/rose/assistant/rose_app/MainActivity.kt
+--------------------------------------------------------------------------------
+package com.rose.assistant.rose_app
+
+import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterActivity() {
+    private val AUDIO_CHANNEL = "rose/audio"
+    private val GALLERY_CHANNEL = "rose/gallery"
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+
+        // Audio Stream & Speakerphone Channel
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, AUDIO_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "setSpeakerphone" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                        audioManager.isSpeakerphoneOn = enabled
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        // System MediaStore Photo Query Channel
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, GALLERY_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getAllPhoneGalleryPhotos" -> {
+                        try {
+                            val photoPaths = mutableListOf<String>()
+                            val projection = arrayOf(
+                                android.provider.MediaStore.Images.Media._ID,
+                                android.provider.MediaStore.Images.Media.DATA
+                            )
+                            val cursor = contentResolver.query(
+                                android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                                projection,
+                                null,
+                                null,
+                                "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC"
+                            )
+                            cursor?.use { c ->
+                                val dataIndex = c.getColumnIndex(android.provider.MediaStore.Images.Media.DATA)
+                                while (c.moveToNext()) {
+                                    if (dataIndex != -1) {
+                                        val path = c.getString(dataIndex)
+                                        if (!path.isNullOrBlank() && java.io.File(path).exists()) {
+                                            photoPaths.add(path)
+                                        }
+                                    }
+                                }
+                            }
+                            result.success(photoPaths)
+                        } catch (e: Exception) {
+                            result.error("GALLERY_ERROR", e.message, null)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+}

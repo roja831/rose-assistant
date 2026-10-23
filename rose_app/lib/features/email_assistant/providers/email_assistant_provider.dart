@@ -11,8 +11,8 @@ final emailStatusProvider =
   } catch (_) {
     return const EmailAssistantStatus(
       enabled: true,
-      requiresApproval: false,
-      connectedEmail: 'user.assistant@gmail.com',
+      requiresApproval: true,
+      connectedEmail: 'roja.seb.2004@gmail.com',
       syncIntervalMinutes: 15,
     );
   }
@@ -35,6 +35,9 @@ class EmailAssistantNotifier {
     bool? enabled,
     bool? requiresApproval,
     String? connectedEmail,
+    String? appPassword,
+    String? imapHost,
+    int? imapPort,
   }) async {
     try {
       await ApiService.instance.patch(
@@ -43,6 +46,9 @@ class EmailAssistantNotifier {
           if (enabled != null) 'enabled': enabled,
           if (requiresApproval != null) 'requires_approval': requiresApproval,
           if (connectedEmail != null) 'connected_email': connectedEmail,
+          if (appPassword != null) 'app_password': appPassword,
+          if (imapHost != null) 'imap_host': imapHost,
+          if (imapPort != null) 'imap_port': imapPort,
         },
       );
       return true;
@@ -51,12 +57,20 @@ class EmailAssistantNotifier {
     }
   }
 
-  static Future<bool> syncInboxNow() async {
+  static Future<Map<String, dynamic>> syncInboxNow() async {
     try {
-      await ApiService.instance.post('/api/modules/email-assistant/sync');
-      return true;
-    } catch (_) {
-      return false;
+      final res =
+          await ApiService.instance.post('/api/modules/email-assistant/sync');
+      return {
+        'success': true,
+        'count': res.data['processed_count'] ?? 0,
+        'message': res.data['message'] ?? 'Inbox synced successfully.',
+      };
+    } catch (e) {
+      return {
+        'success': false,
+        'message': e.toString(),
+      };
     }
   }
 
@@ -67,6 +81,35 @@ class EmailAssistantNotifier {
       return true;
     } catch (_) {
       return false;
+    }
+  }
+
+  static Future<bool> dismissAction(String logId) async {
+    try {
+      await ApiService.instance
+          .post('/api/modules/email-assistant/dismiss/$logId');
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> clearAllLogs() async {
+    try {
+      await ApiService.instance.delete('/api/modules/email-assistant/logs');
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<String?> generatePdf(String logId) async {
+    try {
+      final res = await ApiService.instance
+          .post('/api/modules/email-assistant/generate-pdf/$logId');
+      return res.data['pdf_url'] as String?;
+    } catch (_) {
+      return null;
     }
   }
 }

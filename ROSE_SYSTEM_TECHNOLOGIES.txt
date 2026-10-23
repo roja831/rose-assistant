@@ -1,0 +1,593 @@
+================================================================================
+ROSE (Reactive Omniscient Smart Experience)
+COMPLETE SYSTEM ANALYSIS, TECHNOLOGY STACK & DATABASE SCHEMA REPORT
+================================================================================
+
+1. SYSTEM OVERVIEW & ARCHITECTURE
+--------------------------------------------------------------------------------
+ROSE is a full-stack, voice-first, proactive AI personal assistant system. It
+combines natural language conversation, full-duplex real-time voice calls,
+structured multi-domain action execution (Tasks, Expenses, Medications, Bills,
+Calendar, Inventory, Shopping, Reminders, News, Timeline, Email Assistant, Gallery
+Search), semantic RAG memory, and on-device intelligent automation.
+
+System Topology:
+- Mobile Client: Flutter (Dart) + Android Native Layer (Kotlin)
+- Backend Server: FastAPI (Python 3.10+)
+- Primary Database: SQLite in WAL mode (Async SQLAlchemy + aiosqlite)
+- Vector Memory: ChromaDB with nomic-embed-text embeddings
+- AI Pipeline: Hybrid LLM Client (Local Ollama qwen2.5:7b + Groq Cloud Llama 3.3-70b)
+- Speech Engine: OpenAI Whisper (STT) + Kokoro ONNX (TTS)
+
+
+2. FRONTEND TECHNOLOGY STACK (FLUTTER / DART)
+--------------------------------------------------------------------------------
+- Framework: Flutter SDK >=3.16.0
+- Language: Dart >=3.2.0
+- State Management: flutter_riverpod (^2.5.1)
+- Routing / Navigation: go_router (^14.2.7)
+- HTTP & Networking: dio (^5.4.3), http (^1.6.0)
+- Real-time Event Streaming: web_socket_channel (^3.0.1)
+- Local Relational Database: sqflite (^2.3.3)
+- Key-Value & Secure Storage: shared_preferences (^2.2.3), flutter_secure_storage (^9.2.2)
+- On-Device ML Kit: google_mlkit_image_labeling (^0.12.0), google_mlkit_text_recognition (^0.13.0)
+- UI Design & Glassmorphism: flutter_animate (^4.5.0), google_fonts (^6.2.1), fl_chart (^0.68.0), flutter_markdown_plus (^1.0.12)
+- Voice & Speech: speech_to_text (^7.0.0), flutter_tts (^4.1.0), record (^7.1.1), audioplayers (^6.1.0)
+- Foreground Service & Background Tasks: flutter_foreground_task (^8.8.1)
+- System Permissions: permission_handler (^11.3.1)
+- Media & File Access: image_picker (^1.1.2), file_picker (^8.1.2)
+- Geolocation & Geocoding: geolocator (^12.0.0), geocoding (^3.0.0)
+- Calendar & Date Picker: table_calendar (^3.1.2)
+
+
+3. NATIVE ANDROID TECHNOLOGY STACK (KOTLIN / ANDROID SDK)
+--------------------------------------------------------------------------------
+- Language: Kotlin
+- MethodChannels & EventChannels: Bi-directional communication between Flutter and Android native code
+  * rose/audio (AudioRecord stream & speakerphone control)
+  * rose/notifications (NotificationListenerService event stream)
+  * rose/wakeword (Background WakeWordService launcher)
+  * rose/appcontrol (System intents & WhatsApp automation)
+  * rose/camera (CameraX live preview & OCR snapshot)
+  * rose/gallery (MediaStore ContentResolver query)
+- System MediaStore API: android.provider.MediaStore (Queries 100% of phone gallery photos)
+- Automation Service: AccessibilityService (Auto-taps WhatsApp share/call/send)
+- Telecom Interception: BroadcastReceiver + TelecomManager (Auto-answers incoming calls in Busy/Driving mode with acoustic TTS)
+- Notification Listener: NotificationListenerService
+- Native OCR: Google ML Kit Vision Text Recognition
+
+
+4. BACKEND TECHNOLOGY STACK (FASTAPI / PYTHON)
+--------------------------------------------------------------------------------
+- Framework: FastAPI 0.115.0
+- ASGI Web Server: Uvicorn 0.30.6
+- Language: Python 3.10+
+- ORM & Database Layer: SQLAlchemy 2.0.35 with aiosqlite 0.20.0
+- Database Engine: SQLite in WAL mode (development) / PostgreSQL (production)
+- Authentication & Security: python-jose (JWT HS256 tokens) + PBKDF2-HMAC-SHA256 password hashing
+- Background Task Scheduler: APScheduler 3.10.4 (In-process worker for proactive reminders, daily briefings, email sync)
+- Real-time Communication: WebSockets (websockets 12.0) + Server-Sent Events (StreamingResponse)
+- Document Generation: ReportLab 4.2.5 (PDF), python-docx 1.1.2 (DOCX), python-pptx 1.0.2 (PPTX)
+- Document Parsers: PyPDF2 3.0.1, pdfminer.six 20231228
+- Web Search Grounding: DuckDuckGo Search 6.2.13, Wikipedia 1.4.0, BeautifulSoup4 4.12.3, httpx 0.27.2
+- Logging: Loguru 0.7.2
+- Test Suite: Pytest 9.1.1 with pytest-asyncio 0.23.0 (495 automated unit & integration tests)
+
+
+5. AI / ML / NLP STACK
+--------------------------------------------------------------------------------
+- Primary Local LLM: Ollama (qwen2.5:7b)
+- Fast Cloud LLM: Groq Cloud (llama-3.3-70b-versatile)
+- Hybrid LLM Router: HybridLLMClient (Automatic cloud-first routing with local Ollama fallback)
+- Stage-1 Neural Intent Classifier: EmbeddingGemma (29 intents, 1266 prototype features)
+- Structured Entity Extractor: LangExtract + RoseExtractor
+- Speech-To-Text (STT): OpenAI Whisper (whisper-base)
+- Text-To-Speech (TTS): Kokoro TTS (kokoro-onnx)
+- Voice Activity Detection (VAD): WebRTC VAD (webrtcvad 2.0.10)
+- Vector Embeddings & Memory DB: ChromaDB >=1.0.0 (nomic-embed-text model)
+
+
+6. COMPLETE DATABASE SCHEMA & COLUMNS (33 TABLES)
+--------------------------------------------------------------------------------
+
+A. BACKEND PRIMARY DATABASE (SQLite - rose.db)
+================================================================================
+
+1. TABLE: users
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- full_name (VARCHAR(200))
+- username (VARCHAR(50), Unique, Indexed)
+- email (VARCHAR(200), Unique, Indexed)
+- hashed_password (VARCHAR)
+- is_onboarded (BOOLEAN, Default: 0)
+- ai_name (VARCHAR(50), Default: 'Rose')
+- user_nickname (VARCHAR(50), Nullable)
+- voice_id (VARCHAR(50), Default: 'kokoro_en_us_1')
+- voice_speed (FLOAT, Default: 1.0)
+- gender (VARCHAR(20), Nullable)
+- daily_checkin_enabled (BOOLEAN, Default: 0)
+- daily_checkin_time (VARCHAR(10), Nullable)
+- daily_briefing_call_enabled (BOOLEAN, Default: 0)
+- daily_briefing_call_time (VARCHAR(10), Nullable)
+- wake_word (VARCHAR(50), Default: 'Rose')
+- wake_word_enabled (BOOLEAN, Default: 1)
+- read_aloud_reply (BOOLEAN, Default: 0)
+- default_reminder_channel (VARCHAR(20), Default: 'call')
+- location (VARCHAR(200), Nullable)
+- quiet_hours_start (VARCHAR(10), Default: '22:00')
+- quiet_hours_end (VARCHAR(10), Default: '07:00')
+- created_at (DATETIME)
+- updated_at (DATETIME)
+
+2. TABLE: conversations
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- title (VARCHAR(200), Default: 'New Chat')
+- created_at (DATETIME)
+- updated_at (DATETIME)
+
+3. TABLE: messages
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- conversation_id (VARCHAR, Foreign Key -> conversations.id ON DELETE CASCADE, Indexed)
+- role (VARCHAR(20)) -- user / assistant
+- type (VARCHAR(20), Default: 'text') -- text / voice / file / image
+- content (TEXT)
+- audio_url (VARCHAR, Nullable)
+- file_url (VARCHAR, Nullable)
+- file_name (VARCHAR, Nullable)
+- reply_to_id (VARCHAR, Nullable)
+- reply_to_content (TEXT, Nullable)
+- created_at (DATETIME, Indexed)
+
+4. TABLE: memories
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- content (TEXT)
+- type (VARCHAR(30)) -- pattern, fact, preference, hobby, person, location
+- category (VARCHAR(50), Nullable)
+- reinforce_count (INTEGER, Default: 1)
+- source (VARCHAR(20), Default: 'chat') -- chat / call / extraction
+- saved_at (DATETIME)
+- updated_at (DATETIME)
+
+5. TABLE: profiles
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Unique, Indexed)
+- bio (TEXT, Nullable)
+- address (VARCHAR(300), Nullable)
+- city (VARCHAR(100), Nullable)
+- state (VARCHAR(100), Nullable)
+- pincode (VARCHAR(20), Nullable)
+- timezone (VARCHAR(60), Nullable)
+- occupation (VARCHAR(100), Nullable)
+- college (VARCHAR(200), Nullable)
+- date_of_birth (DATETIME, Nullable)
+- created_at (DATETIME)
+- updated_at (DATETIME)
+
+6. TABLE: preferences
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- key (VARCHAR(100))
+- value (TEXT, Default: '')
+- updated_at (DATETIME)
+- UniqueConstraint("user_id", "key")
+
+7. TABLE: sessions
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- token_hash (VARCHAR(128), Unique, Indexed)
+- user_agent (VARCHAR(300), Nullable)
+- ip_address (VARCHAR(45), Nullable)
+- created_at (DATETIME)
+- expires_at (DATETIME, Nullable)
+- revoked_at (DATETIME, Nullable)
+
+8. TABLE: shopping_items
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- title (VARCHAR(300))
+- category (VARCHAR(50), Default: 'Shopping')
+- priority (VARCHAR(20), Default: 'medium')
+- status (VARCHAR(20), Default: 'pending') -- pending / purchased / dropped
+- deadline (DATETIME, Nullable)
+- purchased_at (DATETIME, Nullable)
+- created_at (DATETIME)
+
+9. TABLE: contacts
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- name (VARCHAR(200))
+- relationship_type (VARCHAR(100), Nullable)
+- phone (VARCHAR(30), Nullable)
+- email (VARCHAR(200), Nullable)
+- organization (VARCHAR(200), Nullable)
+- notes (TEXT, Nullable)
+- created_at (DATETIME)
+
+10. TABLE: habits
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- title (VARCHAR(300))
+- description (TEXT, Nullable)
+- frequency (VARCHAR(100), Nullable)
+- context (VARCHAR(200), Nullable)
+- created_at (DATETIME)
+
+11. TABLE: routines
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- title (VARCHAR(300))
+- schedule (VARCHAR(200), Nullable)
+- start_time (DATETIME, Nullable)
+- end_time (DATETIME, Nullable)
+- active (BOOLEAN, Default: 1)
+- created_at (DATETIME)
+
+12. TABLE: forgetfulness_patterns
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- item (VARCHAR(300))
+- context (VARCHAR(300), Nullable)
+- frequency (INTEGER, Default: 1)
+- last_noted (DATETIME)
+- created_at (DATETIME)
+
+13. TABLE: notifications
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- title (VARCHAR(300))
+- body (TEXT, Nullable)
+- type (VARCHAR(40), Default: 'reminder') -- reminder / info / alert / checkin
+- scheduled_for (DATETIME, Nullable)
+- sent_at (DATETIME, Nullable)
+- read_at (DATETIME, Nullable)
+- created_at (DATETIME)
+
+14. TABLE: semantic_memory_index
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- memory_id (VARCHAR, Foreign Key -> memories.id ON DELETE CASCADE, Unique, Indexed)
+- chroma_id (VARCHAR(128), Unique, Indexed)
+- text (TEXT)
+- created_at (DATETIME)
+- updated_at (DATETIME)
+
+15. TABLE: tasks
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- title (VARCHAR(500))
+- description (TEXT, Nullable)
+- priority (VARCHAR(20), Default: 'medium')
+- status (VARCHAR(20), Default: 'active')
+- category (VARCHAR(50), Nullable)
+- deadline (DATETIME, Nullable)
+- subtasks (JSON, Default: [])
+- progress (INTEGER, Default: 0)
+- is_recurring (BOOLEAN, Default: 0)
+- recurrence_rule (VARCHAR, Nullable)
+- source (VARCHAR(30), Nullable)
+- reminders_enabled (BOOLEAN, Default: 1)
+- reminder_minutes (INTEGER, Default: 5)
+- reminder_24h_sent (BOOLEAN, Default: 0)
+- reminder_1h_sent (BOOLEAN, Default: 0)
+- reminder_15m_sent (BOOLEAN, Default: 0)
+- call_reminders (BOOLEAN, Default: 1)
+- created_at (DATETIME, Indexed)
+- updated_at (DATETIME)
+- completed_at (DATETIME, Nullable)
+
+16. TABLE: timeline_events
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- title (VARCHAR(300))
+- type (VARCHAR(20)) -- routine / one_time
+- recurrence (VARCHAR(100), Nullable)
+- start_time (DATETIME, Nullable)
+- end_time (DATETIME, Nullable)
+- location (VARCHAR(200), Nullable)
+- priority (VARCHAR(20), Default: 'medium')
+- status (VARCHAR(20), Default: 'scheduled') -- scheduled / completed / cancelled
+- related_task_id (VARCHAR, Foreign Key -> tasks.id ON DELETE SET NULL, Nullable)
+- reminder_time (DATETIME, Nullable)
+- reminders_enabled (BOOLEAN, Default: 1)
+- reminder_minutes (INTEGER, Default: 5)
+- call_reminders (BOOLEAN, Default: 1)
+- muted (BOOLEAN, Default: 0)
+- created_at (DATETIME)
+- updated_at (DATETIME)
+
+17. TABLE: medications
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- name (VARCHAR(200))
+- dosage (VARCHAR(100))
+- time (VARCHAR(20))
+- frequency (VARCHAR(100))
+- days (VARCHAR(100), Nullable)
+- start_date (DATETIME, Nullable)
+- end_date (DATETIME, Nullable)
+- instructions (TEXT, Nullable)
+- notifications_enabled (BOOLEAN, Default: 1)
+- call_reminders (BOOLEAN, Default: 1)
+- reminder_minutes (INTEGER, Default: 5)
+- created_at (DATETIME)
+
+18. TABLE: medication_logs
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- medication_id (VARCHAR, Foreign Key -> medications.id ON DELETE CASCADE, Indexed)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- taken_at (DATETIME)
+- status (VARCHAR(20), Default: 'taken') -- taken / skipped
+- notes (TEXT, Nullable)
+
+19. TABLE: expenses
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- amount (FLOAT)
+- currency (VARCHAR(10), Default: 'INR')
+- category (VARCHAR(50))
+- description (VARCHAR(300))
+- date (DATETIME, Indexed)
+- merchant (VARCHAR(100), Nullable)
+- payment_method (VARCHAR(50), Nullable)
+- source (VARCHAR(30), Nullable)
+- linked_bill_id (VARCHAR(100), Nullable, Indexed)
+- idempotency_key (VARCHAR(128), Nullable, Indexed)
+- created_at (DATETIME)
+
+20. TABLE: inventory_items
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- name (VARCHAR(200))
+- category (VARCHAR(50), Nullable)
+- status (VARCHAR(20), Default: 'in_stock') -- in_stock / low / out_of_stock
+- quantity (FLOAT, Nullable)
+- unit (VARCHAR(20), Nullable)
+- replenishment_days (INTEGER, Nullable)
+- last_restocked (DATETIME, Nullable)
+- quantity_to_buy (FLOAT, Nullable)
+- min_stock_threshold (FLOAT, Nullable)
+- purchase_status (VARCHAR(20), Default: 'needed', Nullable)
+- created_at (DATETIME)
+- updated_at (DATETIME, Nullable)
+
+21. TABLE: calendar_events
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- title (VARCHAR(300))
+- type (VARCHAR(30)) -- birthday / anniversary / appointment / other
+- date (DATETIME, Indexed)
+- notes (TEXT, Nullable)
+- recurrence (VARCHAR(100), Nullable)
+- status (VARCHAR(20), Default: 'scheduled', Nullable)
+- timezone (VARCHAR(60), Nullable)
+- remind_day_before (BOOLEAN, Default: 1)
+- remind_on_day (BOOLEAN, Default: 1)
+- reminders_enabled (BOOLEAN, Default: 1)
+- reminder_minutes (INTEGER, Default: 5)
+- call_reminders (BOOLEAN, Default: 1)
+- created_at (DATETIME)
+- updated_at (DATETIME, Nullable)
+
+22. TABLE: bills
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- name (VARCHAR(200))
+- amount (FLOAT)
+- due_date (DATETIME)
+- frequency (VARCHAR(30), Default: 'monthly')
+- category (VARCHAR(50), Nullable)
+- provider (VARCHAR(200), Nullable)
+- remind_day_before (BOOLEAN, Default: 1)
+- remind_on_day (BOOLEAN, Default: 1)
+- reminders_enabled (BOOLEAN, Default: 1)
+- reminder_minutes (INTEGER, Default: 5)
+- call_reminders (BOOLEAN, Default: 1)
+- is_paid (BOOLEAN, Default: 0)
+- is_recurring (BOOLEAN, Default: 0)
+- paid_at (DATETIME, Nullable)
+- created_at (DATETIME)
+- updated_at (DATETIME)
+
+23. TABLE: reminders
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- title (VARCHAR(300))
+- type (VARCHAR(30), Default: 'reminder_calls')
+- time (DATETIME)
+- reminders_enabled (BOOLEAN, Default: 1)
+- reminder_minutes (INTEGER, Default: 5)
+- call_reminders (BOOLEAN, Default: 1)
+- muted (BOOLEAN, Default: 0)
+- status (VARCHAR(20), Default: 'scheduled') -- scheduled / completed / overdue
+- created_at (DATETIME)
+
+24. TABLE: monthly_budgets
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- month (VARCHAR(10), Indexed) -- YYYY-MM
+- category (VARCHAR(50), Default: 'All')
+- amount (FLOAT)
+- created_at (DATETIME)
+
+25. TABLE: news_bookmarks
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- article_id (VARCHAR(100), Indexed)
+- created_at (DATETIME)
+
+26. TABLE: voice_call_logs
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- caller_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- receiver_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- call_type (VARCHAR(30), Default: 'voice')
+- status (VARCHAR(20), Default: 'ongoing') -- ongoing / completed / missed
+- duration_seconds (INTEGER, Nullable)
+- created_at (DATETIME)
+- ended_at (DATETIME, Nullable)
+
+27. TABLE: extracted_items
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- message_id (VARCHAR, Foreign Key -> messages.id ON DELETE SET NULL, Nullable)
+- source (VARCHAR(20), Default: 'chat') -- chat / voice_call
+- category (VARCHAR(30)) -- task / habit / medication / expense / reminder / calendar / bill / shopping / memory / routine / inventory
+- title (VARCHAR(500))
+- raw_text (TEXT, Nullable)
+- extracted_data (JSON, Default: {})
+- status (VARCHAR(20), Default: 'confirmed') -- pending_review / confirmed / dismissed
+- linked_entity_id (VARCHAR, Nullable)
+- created_at (DATETIME, Indexed)
+
+28. TABLE: reminder_calls
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- title (VARCHAR(300))
+- reason (TEXT, Nullable)
+- category (VARCHAR(30), Default: 'reminder') -- task / medication / bill / calendar / personal / reminder
+- linked_entity_id (VARCHAR, Nullable)
+- scheduled_time (DATETIME, Indexed)
+- actual_call_time (DATETIME, Nullable)
+- status (VARCHAR(20), Default: 'scheduled') -- scheduled / completed / missed / snoozed / cancelled
+- snooze_until (DATETIME, Nullable)
+- created_at (DATETIME)
+- updated_at (DATETIME)
+
+29. TABLE: user_facts
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- fact_key (VARCHAR(100), Indexed)
+- fact_value (TEXT)
+- fact_type (VARCHAR(50))
+- confidence (FLOAT, Default: 1.0)
+- source (VARCHAR(30), Nullable) -- chat / voice
+- created_at (DATETIME)
+- updated_at (DATETIME)
+- UniqueConstraint("user_id", "fact_key")
+
+30. TABLE: conversation_cache
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- message (TEXT)
+- message_type (VARCHAR(20), Default: 'user') -- user / assistant
+- created_at (DATETIME)
+- expires_at (DATETIME, Nullable, Indexed)
+
+31. TABLE: email_assistant_settings
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Unique, Indexed)
+- enabled (BOOLEAN, Default: 1)
+- requires_approval (BOOLEAN, Default: 0)
+- connected_email (VARCHAR(200), Default: 'user.assistant@gmail.com')
+- sync_interval_minutes (INTEGER, Default: 15)
+- last_synced_at (DATETIME, Nullable)
+- updated_at (DATETIME)
+
+32. TABLE: email_action_logs
+--------------------------------------------------------------------------------
+- id (VARCHAR, Primary Key)
+- user_id (VARCHAR, Foreign Key -> users.id ON DELETE CASCADE, Indexed)
+- sender (VARCHAR(200))
+- subject (VARCHAR(400))
+- snippet (TEXT, Nullable)
+- category (VARCHAR(50), Default: 'Info Only') -- Meeting Request / Action Item / Billing/Invoice / Info Only
+- action_summary (TEXT)
+- status (VARCHAR(30), Default: 'Completed') -- Completed / Pending Approval / Executed / Drafted
+- draft_reply (TEXT, Nullable)
+- extracted_data (JSON, Default: {})
+- created_at (DATETIME, Indexed)
+
+
+B. FLUTTER MOBILE ON-DEVICE LOCAL DATABASE (SQLite - gallery_search.db)
+================================================================================
+
+33. TABLE: photos
+--------------------------------------------------------------------------------
+- path (TEXT, Primary Key) -- Full device image file path
+- labels (TEXT) -- ML Kit detected object tags (e.g., 'dog, pet, animal, car')
+- ocrText (TEXT) -- ML Kit extracted document text (e.g., 'government of india aadhaar')
+
+
+7. REAL-TIME PROTOCOLS & COMMUNICATION
+--------------------------------------------------------------------------------
+- REST API: HTTP/JSON via Dio (Client) & FastAPI (Server)
+- Server-Sent Events (SSE): text/event-stream for live LLM response streaming
+- WebSockets: ws:// for live notification broadcasts & call alerts
+- Platform Channels: MethodChannel & EventChannel for Flutter <-> Kotlin native bridge
+
+
+8. COMPLETE FUNCTIONAL MODULES (19 MODULES)
+--------------------------------------------------------------------------------
+1. Authentication (Login, Register, Password Reset, Profile Management)
+2. Chat (SSE Streaming AI, File Uploads, PDF/DOCX/PPTX Export)
+3. Voice Call (Full-Duplex Voice Interaction, Barge-In, Echo Protection)
+4. Tasks (Priorities, Deadlines, Subtasks, Recurrence, T-24h/1h/15m Alerts)
+5. Memory (Semantic Vector RAG Search, Fact Tracking, Forgetfulness Patterns)
+6. Expenses (Income/Expense Tracking, Categorization, Monthly Budget Alerts)
+7. Medications (Dose Scheduling, Adherence Logs, Daily Call Reminders)
+8. Bills (Due Date Tracking, Provider Mapping, Recurring Next-Month Bills)
+9. Timeline (Unified Daily Agenda Combining Tasks, Meds, Bills, Events)
+10. Shopping (Product Search, Shopping Lists)
+11. Inventory (Home Stock Management, 6 PM Low-Stock Alerts)
+12. Calendar (Birthdays, Anniversaries, Appointments)
+13. News (Google News RSS Feed, AI Article Q&A, Morning Briefing)
+14. Reminders (Scheduled Notification & Call Alerts)
+15. Hurry Mode (Pre-Departure Checklist Aggregation)
+16. Location (Nearby Places Search)
+17. Email Assistant (AI Inbox Processing, Task/Calendar Extraction, Approval Guardrails)
+18. Gallery Search (Google Photos-style On-Device Semantic Search with ML Kit + OCR)
+19. Settings & Onboarding (User Preferences, AI Voice, Wake-Word Settings)
+
+
+9. SUMMARY TECHNOLOGY MATRIX
+--------------------------------------------------------------------------------
+================================================================================
+LAYER                   TECHNOLOGY / TOOL
+================================================================================
+Mobile Frontend         Flutter 3.16+, Dart 3.2+
+State Management        Riverpod 2.6
+Navigation              GoRouter 14.8
+Backend Framework       FastAPI 0.115, Uvicorn 0.30
+Database ORM            SQLAlchemy 2.0, aiosqlite 0.20
+Primary Database        SQLite (WAL Mode)
+Vector Database         ChromaDB (nomic-embed-text)
+Local LLM               Ollama (qwen2.5:7b)
+Cloud LLM Fallback      Groq Cloud (llama-3.3-70b)
+Local STT               OpenAI Whisper (whisper-base)
+Local TTS               Kokoro TTS (kokoro-onnx)
+On-Device Vision AI     Google ML Kit (Image Labeling + Text Recognition OCR)
+Background Scheduler    APScheduler 3.10
+Android Native          Kotlin (AccessibilityService, MediaStore, TelecomManager)
+================================================================================

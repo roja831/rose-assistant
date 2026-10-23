@@ -113,4 +113,16 @@ class GalleryDatabase {
     final res = await db.rawQuery('SELECT COUNT(*) as count FROM photos');
     return Sqflite.firstIntValue(res) ?? 0;
   }
+
+  static Future<Set<String>> getAllIndexedPaths() async {
+    final db = await database;
+    final List<Map<String, dynamic>> maps =
+        await db.query('photos', columns: ['path']);
+    return maps.map((m) => m['path'] as String).toSet();
+  }
+
+  static Future<void> clearAll() async {
+    final db = await database;
+    await db.delete('photos');
+  }
 }

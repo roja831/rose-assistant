@@ -6,6 +6,11 @@
   into a .wav there and hands it to WhatsApp), so nothing else in the app's
   private storage is ever reachable by another app.
 -->
-<paths>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="rose_voice" path="rose_voice/" />
+    <cache-path name="cache" path="." />
+    <files-path name="files" path="." />
+    <external-path name="external_storage" path="." />
+    <external-cache-path name="ext_cache" path="." />
+    <external-files-path name="ext_files" path="." />
 </paths>

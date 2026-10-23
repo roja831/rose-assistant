@@ -1781,54 +1781,30 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
                       ),
                       boxShadow: glowShadows,
                     ),
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        // Specular highlight on top
-                        Positioned(
-                          top: 12,
-                          left: 20,
-                          child: Container(
-                            width: 44,
-                            height: 22,
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(20),
-                              gradient: LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: [
-                                  Colors.white.withValues(alpha: 0.45),
-                                  Colors.white.withValues(alpha: 0.0),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                        // Center animation / wave bars
-                        if (isAiSpeaking)
-                          _AudioWaveform(pulse: orbPulse)
-                        else if (isUserSpeaking)
-                          const Icon(
-                            Icons.mic_rounded,
-                            size: 38,
-                            color: Colors.white,
-                          )
-                        else if (isProcessing)
-                          RotationTransition(
-                            turns: _orb,
-                            child: const Icon(
-                              Icons.auto_awesome,
-                              size: 34,
-                              color: Colors.white,
-                            ),
-                          )
-                        else
-                          const Icon(
-                            Icons.graphic_eq_rounded,
-                            size: 34,
-                            color: Colors.white,
-                          ),
-                      ],
+                    child: Center(
+                      child: // Center animation / wave bars
+                         isAiSpeaking
+                          ? _AudioWaveform(pulse: orbPulse)
+                          : isUserSpeaking
+                              ? const Icon(
+                                  Icons.mic_rounded,
+                                  size: 38,
+                                  color: Colors.white,
+                                )
+                              : isProcessing
+                                  ? RotationTransition(
+                                      turns: _orb,
+                                      child: const Icon(
+                                        Icons.auto_awesome,
+                                        size: 34,
+                                        color: Colors.white,
+                                      ),
+                                    )
+                                  : const Icon(
+                                      Icons.graphic_eq_rounded,
+                                      size: 34,
+                                      color: Colors.white,
+                                    ),
                     ),
                   ),
                 ],

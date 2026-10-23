@@ -176,17 +176,22 @@ class TaskScheduler:
             logger.info(f"[SCHEDULER] Skipping reminder {payload.get('item_id')}: channel is 'none'")
             return
 
-        # Determine call_type if not explicitly set
+        # Normalize item_id if missing from known alternate keys
+        if not payload.get("item_id"):
+            for k in ("med_id", "medication_id", "task_id", "event_id", "bill_id", "reminder_id"):
+                if payload.get(k):
+                    payload["item_id"] = payload[k]
+                    break
+
+        # Determine call_type: scheduled alarms/reminders MUST be "reminder" or "check_in", NEVER "voice_call"
         call_type = payload.get("call_type")
-        if not call_type:
+        if not call_type or call_type == "voice_call":
             p_type = str(payload.get("type", ""))
             title_lower = str(payload.get("title", "")).lower()
             if payload.get("briefing") is True or "briefing" in title_lower or "check-in" in title_lower or "checkin" in p_type:
                 call_type = "check_in"
-            elif "_reminder" in p_type or payload.get("item_id") or payload.get("med_id") or payload.get("task_id") or payload.get("event_id"):
-                call_type = "reminder"
             else:
-                call_type = "voice_call"
+                call_type = "reminder"
         payload["call_type"] = call_type
 
         logger.info(f"🔔 TRIGGERING SCHEDULED REMINDER/CALL for user {user_id}: {payload}")
@@ -339,6 +344,8 @@ class TaskScheduler:
                 payload = {
                     "type": "bill_reminder",
                     "item_id": bill_id,
+                    "bill_id": bill_id,
+                    "call_type": "reminder",
                     "title": f"💳 Bill due {label}: {name} (₹{amount:g})",
                     "bill_name": name,
                     "amount": amount,
@@ -382,9 +389,12 @@ class TaskScheduler:
                         payload={
                             "type": "task_reminder",
                             "task_id": task_id,
+                            "item_id": task_id,
+                            "call_type": "reminder",
                             "title": title,
                             "minutes_before": minutes_before,
                             "user_id": user_id,
+                            "channel": "call",
                         },
                     )
 
@@ -431,6 +441,7 @@ class TaskScheduler:
             "type": "medication_reminder",
             "med_id": med_id,
             "item_id": med_id,
+            "medication_id": med_id,
             "title": f"Time to take {name}",
             "minutes_before": reminder_minutes,
             "user_id": user_id,
@@ -457,9 +468,12 @@ class TaskScheduler:
                 payload={
                     "type": "timeline_reminder",
                     "event_id": event_id,
+                    "item_id": event_id,
+                    "call_type": "reminder",
                     "title": title,
                     "minutes_before": reminder_minutes,
                     "user_id": user_id,
+                    "channel": "call",
                 },
             )
 

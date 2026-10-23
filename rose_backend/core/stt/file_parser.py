@@ -108,6 +108,28 @@ async def _resolve_vision_model() -> str | None:
     return None
 
 
+def _optimize_image_for_vision(data: bytes, max_dim: int = 800) -> bytes:
+    """Resize high-res photos to standard vision size for local Ollama.
+    This speeds up local Ollama vision inference (gemma3:4b) from ~100s down to ~10-20s
+    while preserving document readability.
+    """
+    try:
+        from PIL import Image
+        import io
+        img = Image.open(io.BytesIO(data))
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        w, h = img.size
+        if max(w, h) > max_dim:
+            img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=80, optimize=True)
+        return out.getvalue()
+    except Exception as e:
+        logger.warning(f"Could not resize image for vision: {e}")
+        return data
+
+
 async def _parse_image(data: bytes) -> str:
     """Use Ollama's vision capabilities to describe the image."""
     model = await _resolve_vision_model()
@@ -116,14 +138,20 @@ async def _parse_image(data: bytes) -> str:
     try:
         import base64
         from core.llm.llm_client import get_ollama_client
-        encoded = base64.b64encode(data).decode()
+        optimized = _optimize_image_for_vision(data)
+        encoded = base64.b64encode(optimized).decode()
+        logger.info(f"Sending optimized image ({len(optimized)} bytes, down from {len(data)}) to vision model: {model}")
         response = await get_ollama_client().chat(
             model=model,
             messages=[{
                 "role": "user",
-                "content": "Describe this image in detail. Extract any text visible in the image.",
+                "content": "Briefly describe this image and transcribe the key visible text clearly and concisely.",
                 "images": [encoded],
             }],
+            options={
+                "num_predict": 280,
+                "temperature": 0.2,
+            },
         )
         return response["message"]["content"]
     except Exception as e:

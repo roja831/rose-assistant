@@ -47,7 +47,7 @@ def _safe_print(msg: str) -> None:
 from models.database import (
     get_db, Conversation, Message, User, AsyncSessionLocal,
     Task, Expense, Medication, CalendarEvent, InventoryItem, Bill, TimelineEvent,
-    Contact, Memory, Habit, Reminder, ReminderCall
+    Contact, Memory, Habit, Reminder, ReminderCall, EmailActionLog
 )
 from api.auth import get_current_user
 from api.websocket import manager
@@ -1827,7 +1827,25 @@ async def _prepare_message_reply(request: Request, user: User, db: AsyncSession)
                 if len(successes) > 1:
                     module_action_result = {"say": _format_multi_module_reply(successes)}
                 else:
-                    module_action_result = {"say": _format_module_reply(successes[0])}
+                    say_text = _format_module_reply(successes[0])
+                    # If reading tasks, also inform about any email work requests
+                    if successes[0].get("module") == "task" and successes[0].get("action") == "read":
+                        try:
+                            _eq = await db.execute(
+                                select(EmailActionLog)
+                                .where(EmailActionLog.user_id == user.id)
+                                .order_by(EmailActionLog.created_at.desc())
+                                .limit(5)
+                            )
+                            _em_logs = _eq.scalars().all()
+                            if _em_logs:
+                                _em_notes = []
+                                for _em in _em_logs:
+                                    _em_notes.append(f"📧 **{_em.subject}** (From: {_em.sender}) — {_em.action_summary}")
+                                say_text += "\n\n📩 **Incoming Email Work Requests:**\n" + "\n".join(_em_notes)
+                        except Exception as _em_err:
+                            logger.debug(f"[CHAT] failed to append email work info: {_em_err}")
+                    module_action_result = {"say": say_text}
         if pending:
             action_context += f"\\n[CRITICAL SYSTEM NOTICE: A duplicate or ambiguous request was detected! Here is the warning: {pending}. YOU MUST ABORT AND ASK THE USER FOR CONFIRMATION (Yes/No). DO NOT claim you completed the request!]"
             module_action_result = {"say": pending[0].get("message", "Please confirm.")}
@@ -2729,7 +2747,7 @@ async def _stream_reply_events(ctx: dict, user: User):
                             payload={
                                 "type": "incoming_call",
                                 "title": "ROSE Proactive Call",
-                                "call_type": "voice_call",
+                                "call_type": "reminder",
                                 "channel": "call",
                                 "auto_open_voice": False,
                                 "user_id": ctx.get("user_id"),

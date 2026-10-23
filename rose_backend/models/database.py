@@ -10,6 +10,7 @@ ChromaDB is a pure optimization: if it is unavailable, every ROSE feature
 continues to work against SQLite alone.
 """
 import os
+from typing import Optional
 from datetime import datetime
 from sqlalchemy import (
     String, Text, Float, Integer, Boolean, DateTime, ForeignKey, JSON, NullPool,
@@ -708,8 +709,11 @@ class EmailAssistantSettings(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True)
     user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    requires_approval: Mapped[bool] = mapped_column(Boolean, default=False)
-    connected_email: Mapped[str] = mapped_column(String(200), default="connected.user@gmail.com")
+    requires_approval: Mapped[bool] = mapped_column(Boolean, default=True)
+    connected_email: Mapped[str] = mapped_column(String(200), default="roja.seb.2004@gmail.com")
+    app_password: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    imap_host: Mapped[Optional[str]] = mapped_column(String(200), default="imap.gmail.com")
+    imap_port: Mapped[Optional[int]] = mapped_column(Integer, default=993)
     sync_interval_minutes: Mapped[int] = mapped_column(Integer, default=15)
     last_synced_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -720,12 +724,13 @@ class EmailActionLog(Base):
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    message_id: Mapped[Optional[str]] = mapped_column(String(300), nullable=True, index=True)
     sender: Mapped[str] = mapped_column(String(200))
     subject: Mapped[str] = mapped_column(String(400))
     snippet: Mapped[str] = mapped_column(Text, nullable=True)
-    category: Mapped[str] = mapped_column(String(50), default="Info Only")  # Meeting Request, Action Item, Billing/Invoice, Info Only
+    category: Mapped[str] = mapped_column(String(50), default="Information")  # Meeting Request, Action Item, Billing/Invoice, Security Alert, Information
     action_summary: Mapped[str] = mapped_column(Text)
-    status: Mapped[str] = mapped_column(String(30), default="Completed")  # Completed, Pending Approval, Executed, Drafted
+    status: Mapped[str] = mapped_column(String(30), default="Pending Approval")  # Pending Approval, Completed, Executed, Dismissed
     draft_reply: Mapped[str] = mapped_column(Text, nullable=True)
     extracted_data: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)

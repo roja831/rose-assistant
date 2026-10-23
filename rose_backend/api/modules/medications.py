@@ -248,10 +248,14 @@ def _schedule_med_reminder(med: Medication, user_id: str, scheduler) -> None:
             hour=r_hh,
             minute=r_mm,
             payload={
+                "type": "medication_reminder",
                 "user_id": user_id,
                 "title": f"Medicine Reminder: Take {med.name}",
                 "body": f"Time to take {med.name} ({med.dosage})",
                 "channel": "call",
+                "call_type": "reminder",
+                "item_id": med.id,
+                "med_id": med.id,
                 "medication_id": med.id,
             },
         )

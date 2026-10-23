@@ -72,8 +72,8 @@ class ApiService {
   Future<Response> get(String path, {Map<String, dynamic>? queryParams, CancelToken? cancelToken}) =>
       _dio.get(path, queryParameters: queryParams, cancelToken: cancelToken);
 
-  Future<Response> post(String path, {dynamic data, FormData? formData, CancelToken? cancelToken}) =>
-      _dio.post(path, data: formData ?? data, cancelToken: cancelToken);
+  Future<Response> post(String path, {dynamic data, FormData? formData, CancelToken? cancelToken, Options? options}) =>
+      _dio.post(path, data: formData ?? data, cancelToken: cancelToken, options: options);
 
   Future<Response> put(String path, {dynamic data}) =>
       _dio.put(path, data: data);

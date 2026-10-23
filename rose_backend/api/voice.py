@@ -1276,8 +1276,8 @@ async def get_call_checklist(
                     "id": m.id,
                     "source": "medication",
                     "category": "Medication",
-                    "title": m.name,
-                    "subtitle": f"{m.dosage} at {m.time}",
+                    "title": f"Take {m.name}" if not m.name.lower().startswith("take") else m.name,
+                    "subtitle": f"{m.dosage} - scheduled at {m.time}" if m.dosage else f"Scheduled at {m.time}",
                     "completed": False,
                 })
             # Check Task
@@ -1325,10 +1325,10 @@ async def get_call_checklist(
                     "subtitle": r.time.strftime('%I:%M %p') if r.time else "Reminder",
                     "completed": r.status == "completed",
                 })
-            # Check TimelineEvent / Habit (Habits ARE allowed in reminder calls!)
+            # Check TimelineEvent / Habit / Routine
             te = await db.get(TimelineEvent, item_id)
             if te and te.user_id == user.id:
-                cat = "Habit" if te.type == "routine" else "Timeline"
+                cat = "Habit" if (te.type or "").lower() == "routine" or getattr(te, "recurrence", "") == "daily" else "Timeline"
                 items.append({
                     "id": te.id,
                     "source": "timeline_event",
@@ -1337,10 +1337,35 @@ async def get_call_checklist(
                     "subtitle": te.start_time.strftime('%I:%M %p') if te.start_time else "Scheduled",
                     "completed": te.status == "completed",
                 })
+            else:
+                from models.database import Habit, Routine
+                h = await db.get(Habit, item_id)
+                if h and h.user_id == user.id:
+                    items.append({
+                        "id": h.id,
+                        "source": "habit",
+                        "category": "Habit",
+                        "title": h.title,
+                        "subtitle": h.frequency or "Habit",
+                        "completed": False,
+                    })
+                r_obj = await db.get(Routine, item_id)
+                if r_obj and r_obj.user_id == user.id:
+                    items.append({
+                        "id": r_obj.id,
+                        "source": "routine",
+                        "category": "Habit",
+                        "title": r_obj.title,
+                        "subtitle": r_obj.schedule or "Routine",
+                        "completed": False,
+                    })
 
-        # Also search for any active items (reminders, tasks, medications) in the surrounding time window (+/- 30 mins)
+        # Also search for any active items (reminders, tasks, medications, habits/routines) in the surrounding time window (-15m to +45m)
+        now_local = _dt.now()
         rem_win_start = now - _td(minutes=15)
         rem_win_end = now + _td(minutes=45)
+        local_win_start = now_local - _td(minutes=15)
+        local_win_end = now_local + _td(minutes=45)
 
         # 1. Other reminders in this window
         co_stmt = select(Reminder).where(
@@ -1366,8 +1391,10 @@ async def get_call_checklist(
             Task.user_id == user.id,
             Task.status != "completed",
             Task.deadline.is_not(None),
-            Task.deadline >= rem_win_start,
-            Task.deadline <= rem_win_end,
+            or_(
+                and_(Task.deadline >= rem_win_start, Task.deadline <= rem_win_end),
+                and_(Task.deadline >= local_win_start, Task.deadline <= local_win_end),
+            )
         )
         co_tasks = (await db.execute(co_tasks_stmt)).scalars().all()
         for ct in co_tasks:
@@ -1381,32 +1408,91 @@ async def get_call_checklist(
                     "completed": ct.status == "completed",
                 })
 
-        # 3. Medications scheduled around current window
+        # 3. Medications scheduled around current window (using local time)
         meds_stmt = select(Medication).where(
             Medication.user_id == user.id,
             Medication.notifications_enabled == True,
         )
         all_meds = (await db.execute(meds_stmt)).scalars().all()
+
+        log_stmt = select(MedicationLog.medication_id).where(
+            MedicationLog.user_id == user.id,
+            MedicationLog.status == "taken",
+            MedicationLog.taken_at >= today_start,
+        )
+        taken_med_ids = set((await db.execute(log_stmt)).scalars().all())
+
         for m in all_meds:
-            if any(it['id'] == m.id for it in items):
+            if m.id in taken_med_ids or any(it['id'] == m.id for it in items):
                 continue
             if m.time:
                 try:
                     parts = m.time.split(":")
                     m_hour = int(parts[0])
                     m_min = int(parts[1]) if len(parts) > 1 else 0
-                    m_dt = now.replace(hour=m_hour, minute=m_min, second=0, microsecond=0)
-                    if rem_win_start <= m_dt <= rem_win_end:
+                    m_dt_local = now_local.replace(hour=m_hour, minute=m_min, second=0, microsecond=0)
+                    if local_win_start <= m_dt_local <= local_win_end:
                         items.append({
                             "id": m.id,
                             "source": "medication",
                             "category": "Medication",
-                            "title": m.name,
-                            "subtitle": f"{m.dosage} - scheduled at {m.time}",
+                            "title": f"Take {m.name}" if not m.name.lower().startswith("take") else m.name,
+                            "subtitle": f"{m.dosage} - scheduled at {m.time}" if m.dosage else f"Scheduled at {m.time}",
                             "completed": False,
                         })
                 except Exception:
                     pass
+
+        # 4. Habits / Routines / Timeline Events in this window
+        co_te_stmt = select(TimelineEvent).where(
+            TimelineEvent.user_id == user.id,
+            TimelineEvent.status != "completed",
+            TimelineEvent.status != "cancelled",
+        )
+        all_te = (await db.execute(co_te_stmt)).scalars().all()
+        for te in all_te:
+            if any(it['id'] == te.id for it in items):
+                continue
+            if te.start_time:
+                in_win = (rem_win_start <= te.start_time <= rem_win_end) or (local_win_start <= te.start_time <= local_win_end)
+                if not in_win and ((te.type or "").lower() == "routine" or getattr(te, "recurrence", "") == "daily"):
+                    te_today_local = now_local.replace(hour=te.start_time.hour, minute=te.start_time.minute, second=0, microsecond=0)
+                    if local_win_start <= te_today_local <= local_win_end:
+                        in_win = True
+                if in_win:
+                    cat = "Habit" if (te.type or "").lower() == "routine" or getattr(te, "recurrence", "") == "daily" else "Timeline"
+                    items.append({
+                        "id": te.id,
+                        "source": "timeline_event",
+                        "category": cat,
+                        "title": te.title,
+                        "subtitle": te.start_time.strftime('%I:%M %p') if te.start_time else "Scheduled",
+                        "completed": False,
+                    })
+
+        # 5. Calendar Events / Birthdays in this window
+        co_ev_stmt = select(CalendarEvent).where(
+            CalendarEvent.user_id == user.id,
+            CalendarEvent.status != "cancelled",
+            CalendarEvent.status != "completed",
+            CalendarEvent.date.is_not(None),
+            or_(
+                and_(CalendarEvent.date >= rem_win_start, CalendarEvent.date <= rem_win_end),
+                and_(CalendarEvent.date >= local_win_start, CalendarEvent.date <= local_win_end),
+            )
+        )
+        co_evs = (await db.execute(co_ev_stmt)).scalars().all()
+        for cev in co_evs:
+            if not any(it['id'] == cev.id for it in items):
+                cat = "Birthday" if "birthday" in (cev.type or "").lower() else "Calendar"
+                items.append({
+                    "id": cev.id,
+                    "source": "calendar_event",
+                    "category": cat,
+                    "title": cev.title,
+                    "subtitle": cev.date.strftime('%I:%M %p') if cev.date else "Upcoming",
+                    "completed": False,
+                })
 
         # If items still empty, add fallback item from title
         if not items:
@@ -1431,12 +1517,13 @@ async def get_call_checklist(
 
         if len(items) == 1:
             speech_script = (
-                f"Hello {user_name}, this call is to remind you to {clean_titles[0]}."
+                f"Hello {user_name}, this call is to remind you: {clean_titles[0]}. "
+                "Please check the box on your screen once done, and end the call."
             )
         else:
             speech_script = (
                 f"Hello {user_name}, this call is to remind you of your upcoming items: {', '.join(clean_titles)}. "
-                "You can check off completed items on your screen, and tap End Call when finished."
+                "You can check off what you have completed on your screen, and tap End Call when finished."
             )
 
     return {
@@ -1527,7 +1614,7 @@ async def complete_checklist_item(
             await broadcast_domain_change(user.id, "timeline", "updated", item_id)
             return {"ok": True, "message": f"Event '{c.title}' marked as completed"}
 
-    elif source in ("timeline_event", "routine"):
+    elif source in ("timeline_event", "routine", "habit"):
         te = await db.get(TimelineEvent, item_id)
         if te and te.user_id == user.id:
             te.status = "completed"
@@ -1535,6 +1622,17 @@ async def complete_checklist_item(
             await db.commit()
             await broadcast_domain_change(user.id, "timeline", "updated", item_id)
             return {"ok": True, "message": f"Timeline event '{te.title}' marked as completed"}
+        from models.database import Habit, Routine
+        h = await db.get(Habit, item_id)
+        if h and h.user_id == user.id:
+            scheduler.cancel_entity_jobs("habit", item_id)
+            await broadcast_domain_change(user.id, "timeline", "updated", item_id)
+            return {"ok": True, "message": f"Habit '{h.title}' marked as completed"}
+        r_item = await db.get(Routine, item_id)
+        if r_item and r_item.user_id == user.id:
+            scheduler.cancel_entity_jobs("routine", item_id)
+            await broadcast_domain_change(user.id, "timeline", "updated", item_id)
+            return {"ok": True, "message": f"Routine '{r_item.title}' marked as completed"}
 
     return {"ok": False, "message": "Item not found or already completed"}
 

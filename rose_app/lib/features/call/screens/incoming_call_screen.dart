@@ -80,20 +80,20 @@ class _IncomingCallScreenState extends ConsumerState<IncomingCallScreen> with Si
     try {
       FlutterCallkitIncoming.endAllCalls();
     } catch (_) {}
-    if (widget.callType == 'voice_call') {
-      // Direct two-way conversational voice call
-      context.pushReplacement('/call/main', extra: {'briefing': widget.isBriefing});
-    } else {
-      // Interactive Checklist Call (Check-in or Reminder)
-      context.pushReplacement(
-        '/call/checklist',
-        extra: {
-          'call_type': widget.callType,
-          'title': widget.title,
-          'item_id': widget.itemId,
-        },
-      );
-    }
+    // All incoming reminder and check-in calls must open the interactive ChecklistCallScreen.
+    // Two-way VoiceCallScreen (/call/main) is ONLY shown when the user explicitly makes
+    // a voice call by pressing the voice call button in the app.
+    final resolvedCallType = (widget.callType == 'check_in' || widget.isBriefing)
+        ? 'check_in'
+        : 'reminder';
+    context.pushReplacement(
+      '/call/checklist',
+      extra: {
+        'call_type': resolvedCallType,
+        'title': widget.title,
+        'item_id': widget.itemId,
+      },
+    );
   }
 
   void _declineCall() {

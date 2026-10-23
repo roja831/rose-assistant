@@ -100,17 +100,25 @@ def _build_groq_key_pool() -> list[str]:
 _groq_key_pool: list[str] = _build_groq_key_pool()
 _groq_key_index: int = 0  # global round-robin cursor
 
+def _get_groq_pool() -> list[str]:
+    global _groq_key_pool
+    if not _groq_key_pool:
+        _groq_key_pool = _build_groq_key_pool()
+    return _groq_key_pool
+
 def _groq_api_key() -> str | None:
     """Return the *primary* Groq key (used only for key-presence checks)."""
-    return _groq_key_pool[0] if _groq_key_pool else None
+    pool = _get_groq_pool()
+    return pool[0] if pool else None
 
 def _groq_next_key() -> str | None:
     """Advance round-robin cursor and return the next available key, or None."""
     global _groq_key_index
-    if not _groq_key_pool:
+    pool = _get_groq_pool()
+    if not pool:
         return None
-    _groq_key_index = (_groq_key_index + 1) % len(_groq_key_pool)
-    return _groq_key_pool[_groq_key_index]
+    _groq_key_index = (_groq_key_index + 1) % len(pool)
+    return pool[_groq_key_index]
 
 
 def _flag(name: str, default: bool = False) -> bool:
@@ -727,7 +735,8 @@ async def _grok_generate(messages: list[dict], *, task: str, timeout: float) -> 
 async def _groq_stream(
     messages: list[dict], *, is_voice: bool, task: str, timeout: float
 ) -> AsyncIterator[str]:
-    if not _groq_key_pool:
+    pool = _get_groq_pool()
+    if not pool:
         raise _ProviderUnavailable("GROQ_API_KEY not set")
     primary_model = _provider_model("groq", task)
     
@@ -738,7 +747,7 @@ async def _groq_stream(
         models_to_try.append("llama-3.1-8b-instant")
 
     global _groq_key_index
-    n_keys = len(_groq_key_pool)
+    n_keys = len(pool)
     
     for model in models_to_try:
         # Snapshot the cursor BEFORE the loop — mutating it inside would cause the
@@ -747,7 +756,7 @@ async def _groq_stream(
         start = _groq_key_index
         for attempt in range(n_keys):
             slot = (start + attempt) % n_keys
-            key = _groq_key_pool[slot]
+            key = pool[slot]
             payload = {
                 "model": model,
                 "messages": messages,
@@ -807,7 +816,8 @@ async def _groq_stream(
 
 
 async def _groq_generate(messages: list[dict], *, task: str, timeout: float) -> str:
-    if not _groq_key_pool:
+    pool = _get_groq_pool()
+    if not pool:
         raise _ProviderUnavailable("GROQ_API_KEY not set")
     primary_model = _provider_model("groq", task)
 
@@ -816,14 +826,14 @@ async def _groq_generate(messages: list[dict], *, task: str, timeout: float) -> 
         models_to_try.append("llama-3.1-8b-instant")
 
     global _groq_key_index
-    n_keys = len(_groq_key_pool)
+    n_keys = len(pool)
     
     for model in models_to_try:
         # Snapshot cursor before loop (same fix as _groq_stream).
         start = _groq_key_index
         for attempt in range(n_keys):
             slot = (start + attempt) % n_keys
-            key = _groq_key_pool[slot]
+            key = pool[slot]
             payload = {
                 "model": model,
                 "messages": messages,

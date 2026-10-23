@@ -472,23 +472,17 @@ def detect_correction(
                 # Genuine rename to a new item
                 if module == "medication":
                     if re.search(r"\btablets?\b", amendment, re.IGNORECASE) or (ctx_name and "tablet" in ctx_name.lower()):
-                        new_title = f"{clean_cand.title()} Tablets"
+                        update_entities["name"] = f"{clean_cand.title()} Tablets"
                     elif re.search(r"\bcapsules?\b", amendment, re.IGNORECASE) or (ctx_name and "capsule" in ctx_name.lower()):
-                        new_title = f"{clean_cand.title()} Capsules"
+                        update_entities["name"] = f"{clean_cand.title()} Capsules"
                     elif re.search(r"\bpills?\b", amendment, re.IGNORECASE) or (ctx_name and "pill" in ctx_name.lower()):
-                        new_title = f"{clean_cand.title()} Pills"
+                        update_entities["name"] = f"{clean_cand.title()} Pills"
                     elif re.search(r"\bsyrups?\b", amendment, re.IGNORECASE) or (ctx_name and "syrup" in ctx_name.lower()):
-                        new_title = f"{clean_cand.title()} Syrup"
+                        update_entities["name"] = f"{clean_cand.title()} Syrup"
                     else:
-                        new_title = clean_cand.title()
+                        update_entities["name"] = clean_cand.title()
                 else:
-                    new_title = clean_cand.title()
-
-                if ctx_name:
-                    update_entities["name"] = ctx_name
-                    update_entities["new_name"] = new_title
-                else:
-                    update_entities["name"] = new_title
+                    update_entities["name"] = clean_cand.title()
         elif ctx_name:
             # Candidate was purely quantity/unit (e.g. "two tablets"), so target is context item
             update_entities["name"] = ctx_name
@@ -764,8 +758,7 @@ _RE_EXPENSE = re.compile(
 )
 
 _RE_REMIND = re.compile(
-    r"\b(?:set\s+(?:a\s+)?reminder(?:\s+(?:to|for|about))?|remind\s+me(?:\s+(?:to|for|about))?|reminder(?:\s+(?:to|for))?)\s*(.+)$",
-    re.IGNORECASE,
+    r"\bremind\s+me\b(?:\s+to)?\s*(.+)$", re.IGNORECASE
 )
 
 
@@ -928,18 +921,17 @@ def detect_write_command(message: str, today: str | None = None) -> dict | None:
             "entities": {"title": title}
         }
 
-    # Medication deletion: "delete calcium tablet", "remove vitamin C", "delete the vitamin D reminder"
+    # A medication reminder is the medication schedule itself, not a generic
+    # reminder row. Keep the medication page and its scheduler in sync.
     m_med_delete = re.search(
-        r"\b(?:delete|remove|cancel)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:reminder|schedule))?$",
+        r"\b(?:delete|remove|cancel)\s+(?:the\s+)?(.+?)\s+reminder\b",
         text,
         re.IGNORECASE,
     )
-    if m_med_delete and re.search(r"\b(?:medicine|medications?|tablets?|pills?|capsules?|vitamins?|calcium|paracetamol|aspirin|mg|mcg|dose|drops?|syrup)\b", text, re.IGNORECASE):
-        if not re.search(r"\b(task|bill|expense|appointment|meeting|event|reservation|subscription)\b", text, re.IGNORECASE):
-            raw_target = m_med_delete.group(1).strip()
-            med_name = re.sub(r"\b(?:the|my|medicine|medications?|tablets?|pills?|capsules?|reminders?|schedule|dose)\b", "", raw_target, flags=re.IGNORECASE).strip()
-            if med_name:
-                return {"module": "medication", "action": "delete", "entities": {"name": med_name.title()}}
+    if m_med_delete and re.search(r"\b(?:medicine|medication|tablet|pill|vitamin|mg|mcg)\b", text, re.IGNORECASE):
+        med_name = re.sub(r"\b(?:medicine|medication|tablet|pill|reminder)\b", "", m_med_delete.group(1), flags=re.IGNORECASE).strip()
+        if med_name:
+            return {"module": "medication", "action": "delete", "entities": {"name": med_name}}
 
     # Quantity corrections to a shopping-list item should mutate its existing
     # inventory row, not create a task or a second row.
@@ -1088,35 +1080,31 @@ def detect_write_command(message: str, today: str | None = None) -> dict | None:
     if m:
         body = m.group(1).strip().rstrip(".")
         time_str = None
-        # Match explicit am/pm (supports "am", "pm", "a.m.", "p.m.", "a.m", "p.m")
-        tm = re.search(r"\b(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm|a\.m\.?|p\.m\.?)\b", body, re.IGNORECASE)
+        tm = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", body, re.IGNORECASE)
         if tm:
             hour = int(tm.group(1))
             minute = int(tm.group(2) or 0)
-            suffix = tm.group(3).lower().replace(".", "")
+            suffix = tm.group(3).lower()
             if suffix == "pm" and hour != 12:
                 hour += 12
             elif suffix == "am" and hour == 12:
                 hour = 0
             time_str = f"{hour:02d}:{minute:02d}"
         else:
-            tm = re.search(r"\bat\s+(\d{1,2})(?:[:.](\d{2}))?\b", body, re.IGNORECASE)
+            tm = re.search(r"\bat\s+(\d{1,2})(?::(\d{2}))?\b", body, re.IGNORECASE)
             if tm:
                 hour = int(tm.group(1))
-                minute = int(tm.group(2) or 0)
                 if 1 <= hour <= 7:
                     hour += 12          # "at 6" means the evening
-                time_str = f"{hour:02d}:{minute:02d}"
+                time_str = f"{hour:02d}:{int(tm.group(2) or 0):02d}"
 
-        # Clean title: strip the time and date phrases
-        title = re.sub(r"\bat\s+\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?)?\b", "", body, flags=re.IGNORECASE)
-        title = re.sub(r"\b\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?)\b", "", title, flags=re.IGNORECASE)
-        title = re.sub(r"\b(?:am|pm|a\.m\.?|p\.m\.?)\b", "", title, flags=re.IGNORECASE)
-        title = re.sub(r"\b(today|tomorrow|tonight|next\s+\w+|in\s+the\s+(?:morning|afternoon|evening|night))\b", "", title, flags=re.IGNORECASE)
-        title = re.sub(r"^\s*(?:to|for|about)\s+", "", title.strip(), flags=re.IGNORECASE)
+        # The reminder body = what to remind about, with the time/date removed.
+        title = re.sub(r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b", "", body,
+                       flags=re.IGNORECASE)
+        title = re.sub(r"\b(today|tomorrow|tonight|next\s+\w+)\b", "", title,
+                       flags=re.IGNORECASE)
         title = re.sub(r"\s+", " ", title).strip(" ,.-")
         if title:
-            title = title.title()
             entities: dict = {"name": title}
             if time_str:
                 entities["time"] = time_str

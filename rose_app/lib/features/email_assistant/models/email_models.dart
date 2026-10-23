@@ -2,6 +2,9 @@ class EmailAssistantStatus {
   final bool enabled;
   final bool requiresApproval;
   final String connectedEmail;
+  final String imapHost;
+  final int imapPort;
+  final bool hasCredentials;
   final int syncIntervalMinutes;
   final String? lastSyncedAt;
 
@@ -9,6 +12,9 @@ class EmailAssistantStatus {
     required this.enabled,
     required this.requiresApproval,
     required this.connectedEmail,
+    this.imapHost = 'imap.gmail.com',
+    this.imapPort = 993,
+    this.hasCredentials = true,
     required this.syncIntervalMinutes,
     this.lastSyncedAt,
   });
@@ -16,8 +22,11 @@ class EmailAssistantStatus {
   factory EmailAssistantStatus.fromJson(Map<String, dynamic> json) {
     return EmailAssistantStatus(
       enabled: json['enabled'] ?? true,
-      requiresApproval: json['requires_approval'] ?? false,
-      connectedEmail: json['connected_email'] ?? 'user.assistant@gmail.com',
+      requiresApproval: json['requires_approval'] ?? true,
+      connectedEmail: json['connected_email'] ?? 'roja.seb.2004@gmail.com',
+      imapHost: json['imap_host'] ?? 'imap.gmail.com',
+      imapPort: json['imap_port'] ?? 993,
+      hasCredentials: json['has_credentials'] ?? true,
       syncIntervalMinutes: json['sync_interval_minutes'] ?? 15,
       lastSyncedAt: json['last_synced_at'],
     );
@@ -49,15 +58,37 @@ class EmailActionLogItem {
     required this.createdAt,
   });
 
+  bool get isPendingApproval =>
+      status.toLowerCase() == 'pending approval';
+
+  bool get isExecuted =>
+      status.toLowerCase() == 'executed' || status.toLowerCase() == 'completed';
+
+  bool get isDismissed =>
+      status.toLowerCase() == 'dismissed';
+
+  String? get taskTitle => extractedData?['task_title'] as String?;
+  String? get eventTitle => extractedData?['event_title'] as String?;
+  String? get dueDate => extractedData?['due_date'] as String?;
+  String? get priority => extractedData?['priority'] as String?;
+  double? get amount => (extractedData?['amount'] as num?)?.toDouble();
+  String? get pdfUrl => extractedData?['pdf_url'] as String?;
+  bool get hasPdf => pdfUrl != null && pdfUrl!.isNotEmpty;
+  String? get deliverableTitle =>
+      extractedData?['deliverable_title'] as String? ?? taskTitle;
+  bool get isWorkDeliverable =>
+      extractedData?['is_work_deliverable'] == true ||
+      (draftReply != null && draftReply!.length > 150);
+
   factory EmailActionLogItem.fromJson(Map<String, dynamic> json) {
     return EmailActionLogItem(
       id: json['id'] ?? '',
       sender: json['sender'] ?? 'Unknown Sender',
       subject: json['subject'] ?? 'No Subject',
       snippet: json['snippet'],
-      category: json['category'] ?? 'Info Only',
-      actionSummary: json['action_summary'] ?? 'Processed by AI',
-      status: json['status'] ?? 'Completed',
+      category: json['category'] ?? 'Information',
+      actionSummary: json['action_summary'] ?? 'Analyzed by AI',
+      status: json['status'] ?? 'Information',
       draftReply: json['draft_reply'],
       extractedData: json['extracted_data'] != null
           ? Map<String, dynamic>.from(json['extracted_data'])

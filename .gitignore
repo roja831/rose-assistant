@@ -28,6 +28,8 @@ get-pip.py
 *.sqlite3
 chroma_data/
 chroma_data_v2/
+rose_backend/static/exports/*
+!rose_backend/static/exports/.gitkeep
 
 # ─── Logs & Dumps ──────────────────────────────────────────
 *.log

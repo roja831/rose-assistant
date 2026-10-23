@@ -388,7 +388,15 @@ class MessagesNotifier extends FamilyAsyncNotifier<List<MessageModel>, String> {
 
     try {
       _cancelToken = CancelToken();
-      final res = await _api.post(ApiConstants.uploadFile, formData: formData, cancelToken: _cancelToken);
+      final res = await _api.post(
+        ApiConstants.uploadFile,
+        formData: formData,
+        cancelToken: _cancelToken,
+        options: Options(
+          receiveTimeout: const Duration(minutes: 5),
+          sendTimeout: const Duration(seconds: 60),
+        ),
+      );
       final userMsg = MessageModel.fromJson(res.data['user_message']);
       final aiMsg = MessageModel.fromJson(res.data['ai_message']);
       
@@ -411,11 +419,34 @@ class MessagesNotifier extends FamilyAsyncNotifier<List<MessageModel>, String> {
         state = AsyncData(state.value!.where((m) => m.id != placeholderUserMsg.id && m.id != placeholderAiMsg.id).toList());
         return;
       }
-      state = AsyncData(state.value!.where((m) => m.id != placeholderUserMsg.id && m.id != placeholderAiMsg.id).toList());
-      rethrow;
+      final errorDetail = e.type == DioExceptionType.receiveTimeout
+          ? 'Image analysis timed out on the device. Please try again.'
+          : 'Failed to process attachment. Please try again.';
+      final failedAiMsg = MessageModel(
+        id: placeholderAiMsg.id,
+        conversationId: arg,
+        role: MessageRole.assistant,
+        type: MessageType.text,
+        content: errorDetail,
+        createdAt: DateTime.now(),
+      );
+      state = AsyncData([
+        ...state.value!.where((m) => m.id != placeholderAiMsg.id),
+        failedAiMsg,
+      ]);
     } catch (_) {
-      state = AsyncData(state.value!.where((m) => m.id != placeholderUserMsg.id && m.id != placeholderAiMsg.id).toList());
-      rethrow;
+      final failedAiMsg = MessageModel(
+        id: placeholderAiMsg.id,
+        conversationId: arg,
+        role: MessageRole.assistant,
+        type: MessageType.text,
+        content: 'Failed to upload attachment. Please try again.',
+        createdAt: DateTime.now(),
+      );
+      state = AsyncData([
+        ...state.value!.where((m) => m.id != placeholderAiMsg.id),
+        failedAiMsg,
+      ]);
     } finally {
       _cancelToken = null;
     }

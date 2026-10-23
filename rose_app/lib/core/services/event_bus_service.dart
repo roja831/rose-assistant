@@ -95,16 +95,18 @@ class EventBusService {
           final channel = payload['channel'] as String?;
           final title = payload['title'] ?? 'ROSE Reminder';
           final isBriefing = payload['briefing'] == true;
-          final callType = (payload['call_type'] as String?) ??
-              (isBriefing ? 'check_in' : 'reminder');
+          final rawCallType = payload['call_type'] as String?;
+          final callType = (rawCallType == 'check_in' || isBriefing) ? 'check_in' : 'reminder';
           final itemId = (payload['item_id'] ??
               payload['task_id'] ??
               payload['med_id'] ??
-              payload['event_id']) as String?;
+              payload['medication_id'] ??
+              payload['event_id'] ??
+              payload['bill_id'] ??
+              payload['reminder_id']) as String?;
 
           if (autoOpen) {
-            // "call me now": don't just ring — tell main.dart to OPEN the
-            // on-device voice-call screen automatically.
+            // Tell main.dart to OPEN the checklist call screen automatically.
             ProactiveEventBus.instance.emit({
               'type': 'voice_call_request',
               'briefing': isBriefing,
@@ -299,7 +301,7 @@ class EventBusService {
       ),
       extra: <String, dynamic>{
         'title': title,
-        'call_type': callType,
+        'call_type': (callType == 'check_in' || isBriefing) ? 'check_in' : 'reminder',
         'briefing': isBriefing,
         'item_id': itemId,
       },

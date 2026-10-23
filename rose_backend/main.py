@@ -195,6 +195,7 @@ async def _async_send_bill_reminder(user_id: str, bill_name: str, amount: float,
                 "type": "incoming_call",
                 "title": f"💳 Bill due in {label}: {bill_name}",
                 "channel": "call",
+                "call_type": "reminder",
             },
             target_user_id=user_id,
         )
@@ -219,6 +220,7 @@ async def _check_inventory_levels():
                         "type": "incoming_call",
                         "title": f"📦 Inventory Update: {len(items)} items out of stock",
                         "channel": "call",
+                        "call_type": "reminder",
                     }, target_user_id=u.id)
                     logger.info(f"Sent 6 PM inventory alert to {u.id}")
     except Exception as e:
@@ -247,6 +249,7 @@ async def _check_expenses():
                         "type": "incoming_call",
                         "title": f"⚠️ Budget Alert: Spent ₹{total_spent} (Limit: ₹{total_budget})",
                         "channel": "call",
+                        "call_type": "reminder",
                     }, target_user_id=u.id)
                     logger.info(f"Sent budget-over alert to {u.id}")
     except Exception as e:
@@ -270,6 +273,7 @@ async def _check_birthdays():
                         "type": "incoming_call",
                         "title": f"🎂 Tomorrow is {e.title}'s birthday!",
                         "channel": "call",
+                        "call_type": "reminder",
                     }, target_user_id=e.user_id)
                     logger.info(f"Sent birthday reminder to {e.user_id} for {e.title}")
     except Exception as e:
