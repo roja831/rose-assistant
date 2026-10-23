@@ -380,69 +380,29 @@ async def trigger_briefing_call(
 # ─── In-memory conversation helpers (low-latency, no per-turn DB re-fetch) ────
 
 async def _bg_extract(text: str, user_id: str, message_id: str | None = None):
-    """Fire-and-forget learning (never blocks the reply).
+    """Fire-and-forget memory learning per voice turn (never blocks the reply).
 
-    Three independent background jobs (same as chat pipeline):
-      1. LangExtract orchestrator — same classification as text chat
-         (tasks/meds/expenses/reminders/facts/…)
-      2. Long-term memory (permanent facts + CREATE/UPDATE task resolution)
-      3. Multi-category module extraction (fallback/supplement)
+    IMPORTANT: During a voice call, we ONLY extract long-term memories (personal
+    facts, preferences, relationships) per turn. Structured module data (tasks,
+    medications, bills, inventory, timeline events) is extracted ONLY after the
+    call ends from the complete transcript via /save-call.
 
-    All are non-fatal so a voice turn always completes normally.
+    This prevents false positives — the user may be mid-sentence, speaking
+    context that doesn't represent an actual intent to create a task or medication.
     """
     from loguru import logger
 
-    # 1. Same orchestrator as chat — classification parity
-    try:
-        from app.intelligence.orchestrator import understand as _semantic_understand
-        from core.services.domain_services import process_actions
-        from models.database import AsyncSessionLocal
-
-        plans = await _semantic_understand(
-            user_id=user_id,
-            conversation_id="voice",
-            message=text,
-            db=None,  # orchestrator uses its own session if db=None
-        )
-        actions = []
-        for plan in plans or []:
-            if plan.get("status") != "READY":
-                continue
-            if plan.get("rose_intent") == "MODULE_ACTION" and plan.get("module"):
-                actions.append({
-                    "module": plan["module"],
-                    "action": plan.get("action", "create"),
-                    "entities": plan.get("entities", {}),
-                })
-        if actions:
-            async with AsyncSessionLocal() as _s:
-                result = await process_actions(actions, user_id, _s, raw_user_text=text)
-                await _s.commit()
-            if result.get("success"):
-                logger.info(
-                    f"[VOICE BG] orchestrator actions applied: "
-                    f"{[x.get('module') for x in result['success']]}"
-                )
-    except Exception as e:  # noqa: BLE001
-        logger.debug(f"[VOICE BG] orchestrator extract skipped (non-fatal): {e}")
-
-    # 2. Long-term memory: facts and short-term cache
+    # Long-term memory only: personal facts, preferences, relationships
     try:
         from core.memory.memory_pipeline import process_memory
         from models.database import AsyncSessionLocal
         async with AsyncSessionLocal() as _s:
             report = await process_memory(user_id, text, _s, source="voice_call")
             await _s.commit()
-            if report.get("fact") or report.get("task"):
-                logger.info(f"[VOICE CALL] background memory: {report}")
+            if report.get("fact"):
+                logger.info(f"[VOICE CALL] background memory saved: {report}")
     except Exception as e:  # noqa: BLE001
         logger.debug(f"[VOICE CALL] memory pipeline skipped (non-fatal): {e}")
-
-    # 3. Unified module extractor (meds, bills, inventory, etc.)
-    try:
-        await extract_and_classify_all(text, user_id, source="voice_call", message_id=message_id)
-    except Exception as e:
-        logger.warning(f"[VOICE CALL] Background extract error: {e}")
 
 
 async def _seed_history_if_needed(db, conversation_id: str, limit: int = 20):
@@ -978,17 +938,18 @@ async def save_call(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Save call transcript and extract all information.
+    Save call transcript and extract all structured information post-call.
     Called when the call ends.
+
+    This is the ONLY place structured module data (tasks, medications, bills,
+    inventory, timeline events) is extracted from voice calls — NEVER during
+    individual turns. This gives the AI the full context of the conversation
+    and avoids false positives from mid-sentence or ambiguous speech.
     """
     from loguru import logger
 
     logger.info(f"[VOICE CALL] Saving call transcript for {user.username}")
 
-    # Ensure the target conversation exists. Fallback ids ('main') resolve to
-    # the SAME per-user row the chat endpoint uses, so a voice transcript lands
-    # in the one default thread instead of creating a second "Main Chat" row
-    # (which is what made the app's chat name flip between the two).
     from api.chat import resolve_conversation_for_user
 
     conv = await resolve_conversation_for_user(
@@ -1012,14 +973,79 @@ async def save_call(
     db.add(summary_msg)
     await db.commit()
 
-    # Extract memories and structured data using unified pipeline
-    try:
-        logger.info("[VOICE CALL] Running unified extraction on full call transcript")
-        await extract_and_classify_all(req.transcript, user.id, source="voice_call", message_id=summary_msg.id)
-    except Exception as e:
-        logger.warning(f"[VOICE CALL] Call extraction error: {e}")
+    # ── Post-call extraction: AI first summarizes what NEEDS to be stored, ──
+    # then the unified extractor saves only confirmed items.
+    # This is intentional: the full transcript gives full context, preventing
+    # the mid-sentence false positives that happen with per-turn extraction.
+    if req.transcript and len(req.transcript.strip()) > 10:
+        try:
+            logger.info("[VOICE CALL] Running post-call structured extraction from full transcript")
+            # Step 1: Use AI to extract a clean action summary from the transcript
+            action_summary = await _extract_voice_call_actions(req.transcript, user)
+            # Step 2: Run unified extraction on the condensed action summary
+            if action_summary:
+                await extract_and_classify_all(
+                    action_summary,
+                    user.id,
+                    source="voice_call",
+                    message_id=summary_msg.id,
+                )
+        except Exception as e:
+            logger.warning(f"[VOICE CALL] Post-call extraction error: {e}")
 
     return {"ok": True}
+
+
+async def _extract_voice_call_actions(transcript: str, user) -> str:
+    """Use AI to extract a concise list of actionable items from a voice call transcript.
+
+    Returns a clean text summary of ONLY what the user explicitly stated they
+    want to store (tasks, medications, bills, inventory, timeline). This summary
+    is then fed to the unified extractor, avoiding false positives from
+    conversational filler, questions, and mid-sentence speech.
+    """
+    from core.llm.provider_router import HybridLLMClient
+    _llm = HybridLLMClient(default_task="extraction")
+
+    user_name = user.user_nickname or user.full_name or "the user"
+
+    prompt = f"""You are ROSE's post-call data extractor. Analyze this voice call transcript between {user_name} and their AI assistant.
+
+Extract ONLY the clear, explicit items that {user_name} mentioned wanting to save, do, take, buy, or pay.
+
+Transcript:
+{transcript[:3000]}
+
+Return a concise plain-text summary of ONLY real actionable items mentioned, one per line. Examples:
+- "Take paracetamol 500mg twice daily at 8 AM and 8 PM"
+- "Buy milk 2 packets, rice 2 kg, oil 1 liter"
+- "Submit the data science assignment by Friday 11:59 PM"
+- "Pay electricity bill 2000 rupees by November 15"
+- "I already paid the internet bill 500 rupees today"
+- "Go to gym every morning at 7 AM"
+- "Running out of sugar, need to buy"
+- "We finished the oil, it's out of stock"
+
+Rules:
+- ONLY include things explicitly stated by {user_name} (not the AI)
+- SKIP general conversation, questions, greetings, and AI responses
+- SKIP anything the user was just asking about (read-only queries)
+- If NOTHING actionable was said by the user, return exactly: NONE
+- Be specific: include quantities, times (with AM/PM), dates, amounts
+
+Actionable items:"""
+
+    try:
+        response = await _llm.generate(prompt, max_tokens=500)
+        response = response.strip()
+        if not response or response.upper() == "NONE" or len(response) < 5:
+            logger.info("[VOICE CALL] No actionable items found in transcript")
+            return ""
+        logger.info(f"[VOICE CALL] Extracted action summary:\n{response}")
+        return response
+    except Exception as e:
+        logger.warning(f"[VOICE CALL] Action summary extraction failed: {e}")
+        return ""
 
 
 # ─── Busy Mode Call Summary ─────────────────────────────────────────────────

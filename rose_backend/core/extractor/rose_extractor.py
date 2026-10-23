@@ -337,24 +337,65 @@ Return ONLY valid JSON (no markdown) or null if no expense mentioned:
 
 async def extract_medication(text: str) -> dict | None:
     """Extract medication details from natural language."""
+    # Pre-flight: must mention a medicine name or medication-related keyword
+    _MED_RE = re.compile(
+        r"\b(?:tablet|pill|capsule|medicine|medication|dose|dosage|mg|ml|drop|drops|"
+        r"syrup|inhaler|injection|insulin|paracetamol|aspirin|ibuprofen|metformin|"
+        r"vitamin|supplement|antibiotic|take|prescribed)\b",
+        re.IGNORECASE,
+    )
+    if not _MED_RE.search(text):
+        return None
+
     now_str = datetime.utcnow().isoformat()
     prompt = f"""Extract medication information from: "{text}"
 
 Current UTC time: {now_str}
 
+Rules for time parsing:
+- ALWAYS use 12-hour format with AM/PM (e.g., "8:00 AM", "7:30 PM")
+- If user says "morning" -> default "8:00 AM"
+- If user says "afternoon" -> default "1:00 PM"
+- If user says "evening" -> default "7:00 PM"
+- If user says "night" or "bedtime" -> default "9:00 PM"
+- If user says "7 o'clock" without AM/PM context -> assume PM if evening context, else AM
+- If multiple times: list all as comma-separated (e.g., "8:00 AM, 2:00 PM, 8:00 PM")
+
+Rules for dosage:
+- Include unit: tablets, capsules, drops, ml, mg, cups, teaspoons
+- Examples: "2 tablets", "5 drops", "10 ml", "1 cup", "500 mg", "2 teaspoons"
+
+Rules for frequency:
+- "once daily", "twice daily", "thrice daily" (3 times)
+- "morning and evening" (twice daily at those times)
+- "morning, afternoon, and evening" (thrice daily)
+- "every monday and friday" -> specific days
+- "as needed" / "when required"
+
+Rules for days:
+- "all" = every day
+- "weekdays" = Monday-Friday
+- "weekends" = Saturday-Sunday
+- Specific days: "Monday, Wednesday, Friday"
+
+CRITICAL: Return null if no clear medication name is mentioned.
+
 Return ONLY valid JSON (no markdown) or null:
 {{
   "name": "<medicine name>",
-  "dosage": "<dosage>",
-  "time": "<HH:MM 24h format>",
-  "frequency": "<once daily|twice daily|thrice daily|weekly|as needed>",
-  "days": "<all|weekdays|weekends or specific days>",
-  "instructions": "<with food|before food|etc or null>"
+  "dosage": "<amount with unit, e.g. '2 tablets', '5 drops', '10 ml'>",
+  "time": "<12-hour format with AM/PM, e.g. '8:00 AM' or '8:00 AM, 7:00 PM'>",
+  "frequency": "<once daily|twice daily|thrice daily|weekly|specific days|as needed>",
+  "days": "<all|weekdays|weekends|Monday Wednesday Friday|etc>",
+  "instructions": "<with food|before food|after food|with water|etc or null>"
 }}"""
 
     response = await _client.generate(prompt)
     try:
-        return parse_json_response(response)
+        result = parse_json_response(response)
+        if result and isinstance(result, dict) and result.get("name"):
+            return result
+        return None
     except Exception:
         return None
 
@@ -385,66 +426,143 @@ Return ONLY valid JSON or null:
 
 
 async def extract_timeline_event(text: str) -> dict | None:
-    """Extract routine or recurring life events."""
+    """Extract routine or recurring life events (habits) or one-time schedule events."""
+    # Pre-flight: must mention time/schedule keywords and a specific activity
+    _TL_RE = re.compile(
+        r"\b(?:daily|every|always|routine|morning|evening|schedule|usually|gym|workout|"
+        r"coffee|tea|breakfast|lunch|dinner|walk|jog|exercise|yoga|meditate|read|study|"
+        r"wake\s*up|sleep|habit|regularly|each\s+day|each\s+week)\b",
+        re.IGNORECASE,
+    )
+    if not _TL_RE.search(text):
+        return None
+
     now_str = datetime.utcnow().isoformat()
-    prompt = f"""Extract timeline event from: "{text}"
+    prompt = f"""Extract a timeline event from: "{text}"
 
 Current UTC time: {now_str}
-Rules: Resolve relative dates to ISO dates.
-CRITICAL: DO NOT extract medications, bills, expenses, shopping items, tasks, calendar appointments, or reminders as timeline events. Return null for those.
+
+DISTINCTION (very important):
+- type "habit" = recurring activity done daily or on specific days
+  Examples: "I go to the gym every morning", "I drink coffee at 9 AM daily"
+- type "one_time" = a single scheduled event on a specific date
+  Examples: "I have a dentist appointment next Tuesday at 3 PM"
+
+NOTE: Tasks with deadlines go to the task module. Calendar events (birthdays, anniversaries) go to calendar. ONLY extract lifestyle habits and routines here.
+
+CRITICAL: DO NOT extract medications, bills, expenses, shopping items, tasks with deadlines, or calendar appointments. Return null for those.
+CRITICAL: Return null if no clear habit or schedule is mentioned.
+
+For time, ALWAYS use 12-hour AM/PM format (e.g., "7:00 AM", "9:00 PM").
 
 Return ONLY valid JSON or null:
 {{
-  "title": "<event title>",
-  "type": "<routine|one_time>",
-  "recurrence": "<e.g., every weekday, daily, every monday>",
-  "start_time": "<ISO date/time if specified, or null>"
+  "title": "<habit/event title>",
+  "type": "<habit|one_time>",
+  "recurrence": "<daily|every morning|every weekday|Monday and Thursday|etc — for habits only, else null>",
+  "start_time": "<ISO datetime for one_time, or time-of-day string like '07:00 AM' for habit, or null>"
 }}"""
     response = await _client.generate(prompt)
     try:
-        return parse_json_response(response)
+        result = parse_json_response(response)
+        if result and isinstance(result, dict) and result.get("title"):
+            return result
+        return None
     except Exception:
         return None
 
 
 async def extract_inventory(text: str) -> dict | None:
-    """Extract home inventory/consumables."""
-    prompt = f"""Extract inventory item from: "{text}"
+    """Extract home inventory/consumables with proper stock status."""
+    # Pre-flight: must mention a consumable item
+    _INV_RE = re.compile(
+        r"\b(?:rice|sugar|milk|oil|dal|flour|salt|tea|coffee|biscuit|bread|butter|egg|eggs|"
+        r"vegetable|fruit|soap|shampoo|toothpaste|detergent|grocery|groceries|"
+        r"stock|finished|ran\s*out|running\s*low|empty|restock|need\s+to\s+buy|"
+        r"we\s+have|in\s+stock|out\s+of|low\s+on)\b",
+        re.IGNORECASE,
+    )
+    if not _INV_RE.search(text):
+        return None
+
+    prompt = f"""Extract inventory item status from: "{text}"
+
+Status mapping rules:
+- "finished", "ran out", "out of", "no more", "we finished", "empty" -> status: "out_of_stock"
+- "running low", "almost out", "low on", "need to buy", "want to buy", "we need" -> status: "need_to_buy"
+- "we have", "in stock", "already have", "enough", "got some" -> status: "in_stock"
+- Default if unclear -> status: "need_to_buy"
+
+Unit examples: kg, grams, liters, ml, packets, bottles, boxes, pieces, dozen
+
+CRITICAL: Return null if no specific household/grocery item is mentioned.
 
 Return ONLY valid JSON or null:
 {{
   "name": "<item name>",
-  "category": "<Food|Cleaning|Toiletries|Other>",
-  "status": "<in_stock|low|out_of_stock>",
+  "category": "<Food|Cleaning|Toiletries|Dairy|Grains|Other>",
+  "status": "<in_stock|need_to_buy|out_of_stock>",
   "quantity": <number or null>,
-  "unit": "<kg|liters|packets or null>"
+  "unit": "<kg|liters|packets|bottles|pieces|grams|ml or null>",
+  "quantity_to_buy": <number if they want to buy a specific amount, else null>
 }}"""
     response = await _client.generate(prompt)
     try:
-        return parse_json_response(response)
+        result = parse_json_response(response)
+        if result and isinstance(result, dict) and result.get("name"):
+            return result
+        return None
     except Exception:
         return None
 
 
 async def extract_bill(text: str) -> dict | None:
-    """Extract bill or recurring payment."""
+    """Extract bill or recurring payment, including already-paid bills."""
+    # Pre-flight: must mention a bill/payment keyword
+    _BILL_RE = re.compile(
+        r"\b(?:bill|pay|paid|payment|electricity|water|gas|internet|wifi|phone|mobile|"
+        r"recharge|rent|emi|loan|insurance|subscription|netflix|amazon|due|owe)\b",
+        re.IGNORECASE,
+    )
+    if not _BILL_RE.search(text):
+        return None
+
     now_str = datetime.utcnow().isoformat()
-    prompt = f"""Extract bill from: "{text}"
+    prompt = f"""Extract bill/payment information from: "{text}"
 
 Current UTC time: {now_str}
-Rules: Resolve relative dates like "tomorrow", "next month" to ISO dates.
+Rules: Resolve relative dates like "tomorrow", "next month", "next week" to ISO dates.
+
+For "already paid" / "I paid" / "paid today" bills:
+- Set is_paid to true
+- Set paid_date to today's ISO date if paid today
+- Also set create_expense to true (it should appear in expenses too)
+
+For upcoming/pending bills:
+- Set is_paid to false
+- Set due_date appropriately
+- Set create_expense to false
+
+CRITICAL: Return null if no bill or payment is mentioned.
 
 Return ONLY valid JSON or null:
 {{
-  "name": "<bill name, e.g., Electricity>",
+  "name": "<bill name, e.g. Electricity, Internet, Rent>",
   "amount": <number>,
-  "due_date": "<ISO date>",
-  "frequency": "<monthly|yearly|once>",
-  "category": "<Utility|Rent|Internet|Other>"
+  "due_date": "<ISO date for upcoming bill, or null if already paid>",
+  "paid_date": "<ISO date if already paid, else null>",
+  "frequency": "<monthly|yearly|once|weekly>",
+  "category": "<Utility|Rent|Internet|Mobile|Subscription|Other>",
+  "provider": "<provider name or null>",
+  "is_paid": <true if already paid, false if pending>,
+  "create_expense": <true if paid and should appear in expenses too, else false>
 }}"""
     response = await _client.generate(prompt)
     try:
-        return parse_json_response(response)
+        result = parse_json_response(response)
+        if result and isinstance(result, dict) and result.get("name"):
+            return result
+        return None
     except Exception:
         return None
 

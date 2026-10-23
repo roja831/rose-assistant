@@ -1,15 +1,147 @@
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:intl/intl.dart';
 import '../../core/theme/app_theme.dart';
+import '../../features/timeline/screens/timeline_screen.dart' show unifiedTimelineProvider;
+import '../../features/tasks/screens/tasks_screen.dart' show tasksProvider, TaskStatus;
 
-class MainDrawer extends StatelessWidget {
+class DrawerPriorityItem {
+  final String id;
+  final String title;
+  final String subtitle;
+  final DateTime time;
+  final String source;
+  final String route;
+  final IconData icon;
+  final Color color;
+
+  const DrawerPriorityItem({
+    required this.id,
+    required this.title,
+    required this.subtitle,
+    required this.time,
+    required this.source,
+    required this.route,
+    required this.icon,
+    required this.color,
+  });
+}
+
+final drawerUpcomingPrioritiesProvider = FutureProvider<List<DrawerPriorityItem>>((ref) async {
+  final now = DateTime.now();
+  final List<DrawerPriorityItem> items = [];
+  final Set<String> seenIds = {};
+
+  (IconData, Color, String) metaForSource(String source) {
+    switch (source.toLowerCase()) {
+      case 'medication':
+        return (Icons.medication_rounded, const Color(0xFF00B894), '/medications');
+      case 'task':
+        return (Icons.task_alt_rounded, const Color(0xFFF39C12), '/tasks');
+      case 'bill':
+        return (Icons.receipt_long_rounded, const Color(0xFFE84393), '/bills');
+      case 'shopping':
+        return (Icons.shopping_bag_rounded, const Color(0xFF1ABC9C), '/inventory');
+      case 'routine':
+      case 'habit':
+        return (Icons.repeat_rounded, const Color(0xFF9B51E0), '/timeline');
+      case 'calendar_event':
+      case 'event':
+        return (Icons.event_rounded, const Color(0xFF3498DB), '/timeline');
+      case 'reminder':
+        return (Icons.alarm_rounded, const Color(0xFF6C63FF), '/timeline');
+      case 'expense':
+        return (Icons.payments_rounded, const Color(0xFFE67E22), '/expenses');
+      default:
+        return (Icons.schedule_rounded, AppColors.roseCyan, '/timeline');
+    }
+  }
+
+  // 1. Fetch today's timeline items
+  try {
+    final todayList = await ref.watch(unifiedTimelineProvider(now).future);
+    for (final item in todayList) {
+      if (!item.done && seenIds.add(item.id)) {
+        final (icon, color, route) = metaForSource(item.source);
+        final timeStr = DateFormat('h:mm a').format(item.time);
+        items.add(DrawerPriorityItem(
+          id: item.id,
+          title: item.title,
+          subtitle: 'Today • $timeStr${item.subtitle.isNotEmpty ? ' (${item.subtitle})' : ''}',
+          time: item.time,
+          source: item.source,
+          route: route,
+          icon: icon,
+          color: color,
+        ));
+      }
+    }
+  } catch (_) {}
+
+  // 2. If fewer than 4 items, include tomorrow's timeline items
+  if (items.length < 4) {
+    try {
+      final tomorrow = now.add(const Duration(days: 1));
+      final tomorrowList = await ref.watch(unifiedTimelineProvider(tomorrow).future);
+      for (final item in tomorrowList) {
+        if (!item.done && seenIds.add(item.id)) {
+          final (icon, color, route) = metaForSource(item.source);
+          final timeStr = DateFormat('h:mm a').format(item.time);
+          items.add(DrawerPriorityItem(
+            id: item.id,
+            title: item.title,
+            subtitle: 'Tomorrow • $timeStr${item.subtitle.isNotEmpty ? ' (${item.subtitle})' : ''}',
+            time: item.time,
+            source: item.source,
+            route: route,
+            icon: icon,
+            color: color,
+          ));
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 3. If still fewer than 4 items, include active tasks
+  if (items.length < 4) {
+    try {
+      final tasks = await ref.watch(tasksProvider.future);
+      for (final t in tasks) {
+        if (t.status == TaskStatus.active && seenIds.add(t.id)) {
+          final dueStr = t.deadline != null 
+              ? 'Due ${DateFormat('MMM d, h:mm a').format(t.deadline!)}' 
+              : 'Priority: ${t.priority.name.toUpperCase()}';
+          final (icon, color, route) = metaForSource('task');
+          items.add(DrawerPriorityItem(
+            id: t.id,
+            title: t.title,
+            subtitle: dueStr,
+            time: t.deadline ?? now.add(const Duration(days: 2)),
+            source: 'task',
+            route: route,
+            icon: icon,
+            color: color,
+          ));
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Sort upcoming chronologically
+  items.sort((a, b) => a.time.compareTo(b.time));
+  return items.take(4).toList();
+});
+
+class MainDrawer extends ConsumerWidget {
   const MainDrawer({super.key});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
+    final upcomingAsync = ref.watch(drawerUpcomingPrioritiesProvider);
     
     // Premium adaptive colors
     final bgColor = isDark 
@@ -137,8 +269,7 @@ class MainDrawer extends StatelessWidget {
 
                           const SizedBox(height: 24),
 
-                          // Secondary modules. Calendar and Reminders are shown
-                          // as part of the unified Timeline instead.
+                          // Secondary modules
                           Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 8),
                             child: Text(
@@ -179,56 +310,202 @@ class MainDrawer extends StatelessWidget {
                           
                           const SizedBox(height: 32),
                           
-                          // Dashboard / Priority Section
+                          // Priority & Up Next Section Header
                           Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 8),
-                            child: Text(
-                              'PRIORITY & UP NEXT',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.bold,
-                                color: subtitleColor.withValues(alpha: 0.5),
-                                letterSpacing: 1.2,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          Container(
-                            margin: const EdgeInsets.symmetric(horizontal: 4),
-                            padding: const EdgeInsets.all(16),
-                            decoration: BoxDecoration(
-                              color: isDark ? Colors.white.withValues(alpha: 0.05) : Colors.black.withValues(alpha: 0.03),
-                              borderRadius: BorderRadius.circular(20),
-                              border: Border.all(
-                                color: isDark ? Colors.white12 : Colors.black.withValues(alpha: 0.05),
-                              ),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
-                                Row(
-                                  children: [
-                                    const Icon(Icons.check_circle_outline_rounded, size: 20, color: AppColors.success),
-                                    const SizedBox(width: 8),
-                                    Text('All caught up!', 
-                                      style: TextStyle(color: textColor, fontWeight: FontWeight.w600)),
-                                  ],
-                                ),
-                                const SizedBox(height: 8),
                                 Text(
-                                  'Your upcoming tasks and priorities will appear here.',
-                                  style: TextStyle(color: subtitleColor, fontSize: 12, height: 1.4),
+                                  'PRIORITY & UP NEXT',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                    color: subtitleColor.withValues(alpha: 0.6),
+                                    letterSpacing: 1.2,
+                                  ),
+                                ),
+                                InkWell(
+                                  onTap: () {
+                                    Navigator.pop(context);
+                                    context.push('/timeline');
+                                  },
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: const Padding(
+                                    padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          'Timeline',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: AppColors.rosePurple,
+                                          ),
+                                        ),
+                                        SizedBox(width: 2),
+                                        Icon(Icons.chevron_right_rounded, size: 14, color: AppColors.rosePurple),
+                                      ],
+                                    ),
+                                  ),
                                 ),
                               ],
                             ),
                           ),
-                          const SizedBox(height: 40),
+                          const SizedBox(height: 12),
+
+                          // Upcoming Items List
+                          upcomingAsync.when(
+                            loading: () => Container(
+                              margin: const EdgeInsets.symmetric(horizontal: 4),
+                              padding: const EdgeInsets.all(20),
+                              decoration: BoxDecoration(
+                                color: isDark ? Colors.white.withValues(alpha: 0.04) : Colors.black.withValues(alpha: 0.02),
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.05),
+                                ),
+                              ),
+                              child: const Center(
+                                child: SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.rosePurple),
+                                ),
+                              ),
+                            ),
+                            error: (_, __) => _buildEmptyPriorityCard(isDark, textColor, subtitleColor),
+                            data: (items) {
+                              if (items.isEmpty) {
+                                return _buildEmptyPriorityCard(isDark, textColor, subtitleColor);
+                              }
+                              return Column(
+                                children: items.map((item) => _DrawerPriorityCard(item: item)).toList(),
+                              );
+                            },
+                          ),
+                          const SizedBox(height: 36),
                         ],
                       ),
                     ),
                   ),
                 ],
               ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEmptyPriorityCard(bool isDark, Color textColor, Color subtitleColor) {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 4),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: isDark ? Colors.white.withValues(alpha: 0.05) : Colors.black.withValues(alpha: 0.03),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: isDark ? Colors.white12 : Colors.black.withValues(alpha: 0.05),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.check_circle_outline_rounded, size: 20, color: AppColors.success),
+              const SizedBox(width: 8),
+              Text('All caught up!',
+                  style: TextStyle(color: textColor, fontWeight: FontWeight.w600)),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'No upcoming priorities for today or tomorrow.',
+            style: TextStyle(color: subtitleColor, fontSize: 12, height: 1.4),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DrawerPriorityCard extends StatelessWidget {
+  final DrawerPriorityItem item;
+
+  const _DrawerPriorityCard({required this.item});
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final textColor = isDark ? Colors.white : AppColors.lightTextPrimary;
+    final subtitleColor = isDark ? Colors.white70 : AppColors.lightTextSecondary;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: BoxDecoration(
+        color: isDark ? Colors.white.withValues(alpha: 0.05) : Colors.black.withValues(alpha: 0.03),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.05),
+        ),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: () {
+            Navigator.pop(context);
+            context.push(item.route);
+          },
+          borderRadius: BorderRadius.circular(16),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: item.color.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(item.icon, size: 18, color: item.color),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        item.title,
+                        style: TextStyle(
+                          color: textColor,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 13,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        item.subtitle,
+                        style: TextStyle(
+                          color: subtitleColor,
+                          fontSize: 11,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.arrow_forward_ios_rounded,
+                  size: 12,
+                  color: isDark ? Colors.white30 : Colors.black26,
+                ),
+              ],
             ),
           ),
         ),

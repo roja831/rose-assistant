@@ -332,24 +332,37 @@ async def save_extraction_to_db(user_id: str, intent: str, data: dict, db: Async
             db.add(exp)
 
         elif intent == "medication":
+            # Time stored as extracted (12-hour AM/PM format from extractor)
+            med_time = (data.get("time") or "8:00 AM").strip()
             med = Medication(
                 id=str(uuid.uuid4()),
                 user_id=user_id,
                 name=data.get("name") or "",
                 dosage=data.get("dosage") or "",
-                time=data.get("time") or "08:00",
-                frequency=data.get("frequency") or "daily",
+                time=med_time,
+                frequency=data.get("frequency") or "once daily",
                 days=data.get("days"),
                 instructions=data.get("instructions"),
             )
             db.add(med)
 
-            # Attempt to parse time and schedule today's medication reminder
+            # Schedule medication reminder based on first time in the list
             try:
-                hour, minute = map(int, med.time.split(':'))
-                now = datetime.utcnow()
-                trigger_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                if trigger_time > now:
+                # Handle comma-separated multiple times (e.g., "8:00 AM, 7:00 PM")
+                first_time_str = med_time.split(",")[0].strip()
+                # Parse 12-hour AM/PM format
+                import re as _re
+                _12h = _re.match(r"(\d{1,2}):(\d{2})\s*(AM|PM)", first_time_str, _re.IGNORECASE)
+                if _12h:
+                    hour, minute, period = int(_12h.group(1)), int(_12h.group(2)), _12h.group(3).upper()
+                    if period == "PM" and hour != 12:
+                        hour += 12
+                    elif period == "AM" and hour == 12:
+                        hour = 0
+                    now = datetime.utcnow()
+                    trigger_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                    if trigger_time <= now:
+                        trigger_time += timedelta(days=1)
                     scheduler.schedule_medication_reminders(
                         med_id=med.id,
                         name=med.name,
@@ -398,7 +411,9 @@ async def save_extraction_to_db(user_id: str, intent: str, data: dict, db: Async
 
         elif intent == "timeline":
             dt = _safe_parse_dt(data.get("start_time") or data.get("time"))
-            te_type = data.get("type") or "routine"
+            # Map extractor's 'habit' type to DB's 'routine' type
+            te_raw_type = (data.get("type") or "routine").lower()
+            te_type = "routine" if te_raw_type in ("habit", "routine") else "one_time"
             te = TimelineEvent(
                 id=str(uuid.uuid4()),
                 user_id=user_id,
@@ -423,14 +438,24 @@ async def save_extraction_to_db(user_id: str, intent: str, data: dict, db: Async
                 )
 
         elif intent == "inventory":
+            # Map need_to_buy -> low for DB compatibility
+            raw_status = (data.get("status") or "need_to_buy").lower()
+            if raw_status == "need_to_buy":
+                db_status = "low"
+            elif raw_status == "out_of_stock":
+                db_status = "out_of_stock"
+            else:
+                db_status = "in_stock"
+
             inv = InventoryItem(
                 id=str(uuid.uuid4()),
                 user_id=user_id,
                 name=data.get("name") or "",
                 category=data.get("category") or "Other",
-                status=data.get("status") or "low",
+                status=db_status,
                 quantity=float(data.get("quantity")) if data.get("quantity") else None,
                 unit=data.get("unit"),
+                quantity_to_buy=float(data.get("quantity_to_buy")) if data.get("quantity_to_buy") else None,
             )
             db.add(inv)
 
@@ -442,25 +467,43 @@ async def save_extraction_to_db(user_id: str, intent: str, data: dict, db: Async
                 )
 
         elif intent == "bill":
-            dt = _safe_parse_dt(data.get("due_date")) or datetime.utcnow()
+            dt = _safe_parse_dt(data.get("due_date")) if not data.get("is_paid") else None
+            if dt is None and not data.get("is_paid"):
+                dt = datetime.utcnow()
             bill = Bill(
                 id=str(uuid.uuid4()),
                 user_id=user_id,
                 name=data.get("name") or "",
                 amount=float(data.get("amount") or 0),
-                due_date=dt,
+                due_date=dt or datetime.utcnow(),
                 frequency=data.get("frequency") or "monthly",
                 category=data.get("category") or "Other",
+                provider=data.get("provider"),
+                is_paid=bool(data.get("is_paid", False)),
+                paid_at=_safe_parse_dt(data.get("paid_date")) if data.get("is_paid") else None,
             )
             db.add(bill)
 
-            # Remind the day before and on the due day (9:00 AM), plus a
-            # front-end Reminders row so it is visible in the app.
-            if dt:
-                due_before = dt.replace(hour=9, minute=0, second=0, microsecond=0) - timedelta(days=1)
+            # If already paid: auto-create an expense entry too
+            if data.get("is_paid") or data.get("create_expense"):
+                paid_dt = _safe_parse_dt(data.get("paid_date")) or datetime.utcnow()
+                exp = Expense(
+                    id=str(uuid.uuid4()),
+                    user_id=user_id,
+                    amount=bill.amount,
+                    category="Bills",
+                    description=f"{bill.name} payment",
+                    source="extraction",
+                    linked_bill_id=bill.id,
+                )
+                exp.date = paid_dt
+                db.add(exp)
+                logger.info(f"[CHAT] Auto-created expense for paid bill: {bill.name} ₹{bill.amount}")
+            elif dt:  # Only schedule reminders for upcoming unpaid bills
+                due_before = dt.replace(hour=9, minute=0, second=0, microsecond=0) - timedelta(days=7)
                 due_day = dt.replace(hour=9, minute=0, second=0, microsecond=0)
                 now = datetime.utcnow()
-                for label, remind_at in (("Bill due tomorrow", due_before), ("Bill due today", due_day)):
+                for label, remind_at in (("Bill due in a week", due_before), ("Bill due today", due_day)):
                     if remind_at > now:
                         await _safe_schedule_call(
                             job_id=f"bill_{bill.id}_{int(remind_at.timestamp())}",

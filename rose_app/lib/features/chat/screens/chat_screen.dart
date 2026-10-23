@@ -23,6 +23,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../../../shared/widgets/glass_widgets.dart';
 import '../../../shared/widgets/main_drawer.dart';
 import '../widgets/typing_indicator.dart';
+import '../widgets/animated_typing_markdown.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/debug_logger.dart';
 import '../providers/chat_provider.dart';
@@ -55,6 +56,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   MessageModel? _replyingTo;
   String? _speakingMessageId;
   Timer? _sttRestartTimer; // For continuous dictation loop
+  final Set<String> _completedMessageIds = {};
+  bool _initialLoadCompleted = false;
 
   @override
   void initState() {
@@ -734,9 +737,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         _scrollToBottom(animate: false);
       }
     };
-    // Once streamed content is showing, the placeholder bubble IS the last
-    // message, so the typing indicator row must not add an extra slot.
-    final showTypingIndicator = _isSending && chatNotifier.streamingText.isEmpty;
     final conversations = ref.watch(conversationsProvider).value ?? [];
     final conversation = conversations.firstWhere(
       (c) => c.id == widget.conversationId,
@@ -767,9 +767,22 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 loading: () => const Center(child: CircularProgressIndicator()),
                 error: (e, _) => Center(child: Text('Error: $e')),
                 data: (messages) {
+                  if (!_initialLoadCompleted && messages.isNotEmpty) {
+                    for (final m in messages) {
+                      _completedMessageIds.add(m.id);
+                    }
+                    _initialLoadCompleted = true;
+                  }
+
                   if (messages.isEmpty) {
                     return _buildWelcomeState(context, aiName);
                   }
+
+                  final hasActivePlaceholder = messages.any(
+                    (m) => m.role == MessageRole.assistant && (m.content == '…' || m.content.isEmpty),
+                  );
+                  final showTypingIndicator = _isSending && chatNotifier.streamingText.isEmpty && !hasActivePlaceholder;
+
                   return Stack(
                     children: [
                       ListView.builder(
@@ -786,14 +799,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           }
                           
                           final messageIndex = reversedIndex;
-                          
+                          final msg = messages[messageIndex];
+                          final isStreaming = chatNotifier.isStreaming && msg.id == chatNotifier.streamingAiId;
+                          final shouldAnimate = !_completedMessageIds.contains(msg.id) && msg.role != MessageRole.user;
+
                           return _MessageBubble(
-                            message: messages[messageIndex],
+                            message: msg,
                             aiName: aiName,
-                            isSpeaking: _speakingMessageId == messages[messageIndex].id,
-                            onReply: (msg) => setState(() => _replyingTo = msg),
+                            isSpeaking: _speakingMessageId == msg.id,
+                            shouldAnimateTyping: shouldAnimate,
+                            isStreaming: isStreaming,
+                            onTypingComplete: () => setState(() => _completedMessageIds.add(msg.id)),
+                            onType: () {
+                              if (_scrollController.hasClients && _scrollController.position.pixels < 120) {
+                                _scrollToBottom(animate: false);
+                              }
+                            },
+                            onReply: (m) => setState(() => _replyingTo = m),
                             onSpeak: _speakMessage,
-                            onExport: (fmt) => _exportMessage(messages[messageIndex].id, fmt),
+                            onExport: (fmt) => _exportMessage(msg.id, fmt),
                           ).animate(delay: (index * 20).ms).fadeIn(duration: 300.ms);
                         },
                       ),
@@ -1151,6 +1175,10 @@ class _MessageBubble extends StatelessWidget {
   final MessageModel message;
   final String aiName;
   final bool isSpeaking;
+  final bool shouldAnimateTyping;
+  final bool isStreaming;
+  final VoidCallback? onTypingComplete;
+  final VoidCallback? onType;
   final Function(MessageModel) onReply;
   final Function(MessageModel) onSpeak;
   final Function(ExportFormat) onExport;
@@ -1159,6 +1187,10 @@ class _MessageBubble extends StatelessWidget {
     required this.message,
     required this.aiName,
     required this.isSpeaking,
+    this.shouldAnimateTyping = false,
+    this.isStreaming = false,
+    this.onTypingComplete,
+    this.onType,
     required this.onReply,
     required this.onSpeak,
     required this.onExport,
@@ -1301,14 +1333,26 @@ class _MessageBubble extends StatelessWidget {
     }
 
     if (!isUser) {
+      if (message.content == '…' || message.content.isEmpty) {
+        return const InlineTypingIndicator();
+      }
+
+      if (message.content.contains('```') && !shouldAnimateTyping) {
+        return _buildCodeContent(context, isDark);
+      }
+
       final moduleAction = _buildModuleShortcut(context, isDark);
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          MarkdownBody(
-            data: message.content,
+          AnimatedTypingMarkdown(
+            text: message.content,
+            animate: shouldAnimateTyping,
+            isStreaming: isStreaming,
             onTapLink: (text, href, title) => _handleLinkTap(context, href),
             styleSheet: _buildMarkdownStyleSheet(context, isDark),
+            onType: onType,
+            onTypingComplete: onTypingComplete,
           ),
           if (moduleAction != null) ...[
             const SizedBox(height: 10),

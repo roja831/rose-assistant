@@ -94,3 +94,77 @@ class _TypingIndicatorState extends State<TypingIndicator> with SingleTickerProv
     return 1.0 - ((value - 0.5) * 2) * 0.8;
   }
 }
+
+class InlineTypingIndicator extends StatefulWidget {
+  const InlineTypingIndicator({super.key});
+
+  @override
+  State<InlineTypingIndicator> createState() => _InlineTypingIndicatorState();
+}
+
+class _InlineTypingIndicatorState extends State<InlineTypingIndicator> with SingleTickerProviderStateMixin {
+  late AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(vsync: this, duration: const Duration(milliseconds: 1200))
+      ..repeat();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+      child: AnimatedBuilder(
+        animation: _controller,
+        builder: (context, _) {
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (int i = 0; i < 3; i++) ...[
+                if (i > 0) const SizedBox(width: 4),
+                Transform.translate(
+                  offset: Offset(0, -3.0 * _getWave(i, _controller.value)),
+                  child: Container(
+                    width: 6,
+                    height: 6,
+                    decoration: const BoxDecoration(
+                      gradient: AppColors.primaryGradient,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(width: 8),
+              Text(
+                'Thinking...',
+                style: TextStyle(
+                  color: isDark ? Colors.white60 : Colors.black45,
+                  fontSize: 12,
+                  fontStyle: FontStyle.italic,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  double _getWave(int index, double val) {
+    final phase = (val * 3.1415926 * 2 - (index * 0.8));
+    final s = (phase % (3.1415926 * 2)).clamp(0.0, 3.1415926);
+    return (s == 0.0) ? 0.0 : (phase).abs().clamp(0.0, 1.0);
+  }
+}
+

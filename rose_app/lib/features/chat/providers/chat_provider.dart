@@ -129,6 +129,9 @@ class MessagesNotifier extends FamilyAsyncNotifier<List<MessageModel>, String> {
   /// first token arrives).
   String streamingText = '';
 
+  /// Message ID of the currently streaming AI reply.
+  String? streamingAiId;
+
   Future<void> sendTextMessage(String content, {String? replyToId, String? replyToContent}) async {
     final userMsg = MessageModel(
       id: _uuid.v4(),
@@ -150,6 +153,7 @@ class MessagesNotifier extends FamilyAsyncNotifier<List<MessageModel>, String> {
 
     void upsertStreaming(String aiContent) {
       aiId ??= _uuid.v4();
+      streamingAiId = aiId;
       streamingText = aiContent;
       final List<MessageModel> msgs = [...?state.value];
       final existing = aiId != null ? msgs.indexWhere((m) => m.id == aiId) : -1;
@@ -174,6 +178,7 @@ class MessagesNotifier extends FamilyAsyncNotifier<List<MessageModel>, String> {
         (state.value ?? []).where((m) => m.id != aiId).toList(),
       );
       aiId = null;
+      streamingAiId = null;
       streamingText = '';
     }
 
@@ -263,6 +268,7 @@ class MessagesNotifier extends FamilyAsyncNotifier<List<MessageModel>, String> {
       
       isStreaming = false;
       streamingText = '';
+      streamingAiId = null;
       
       // Replace the streaming placeholder with the final server message.
       state = AsyncData([
