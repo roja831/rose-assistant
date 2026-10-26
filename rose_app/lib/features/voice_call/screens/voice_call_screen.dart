@@ -1188,7 +1188,10 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
       .toList();
 
   String _cleanTextForTts(String text) {
-    var clean = text.replaceAll(RegExp(r'[*_#`]'), '');
+    // Strip markdown links like [Open in Google Maps](url) -> ""
+    var clean = text.replaceAll(RegExp(r'\[(?:Open in )?[^\]]+\]\([^\)]+\)', caseSensitive: false), '');
+    clean = clean.replaceAll(RegExp(r'https?://\S+'), '');
+    clean = clean.replaceAll(RegExp(r'[*_#`]'), '');
     clean = clean.replaceAll(
       RegExp(
         r'[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}'
@@ -1198,7 +1201,7 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
       ),
       '',
     );
-    return clean;
+    return clean.trim();
   }
 
   // ── Intro / manual interrupt ───────────────────────────────────────────────

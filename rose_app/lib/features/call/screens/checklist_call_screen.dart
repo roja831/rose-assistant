@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:go_router/go_router.dart';
+import '../../chat/providers/chat_provider.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/network/api_service.dart';
 import '../../../core/theme/app_theme.dart';
@@ -41,10 +42,76 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
 
   List<Map<String, dynamic>> _items = [];
 
+  static String cleanReminderTitle(String raw) {
+    return raw
+        .replaceAll(RegExp(r'\s*\((?:in\s+)?\d+m\)$', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\s*\(now\)$', caseSensitive: false), '')
+        .replaceAll(RegExp(r'^(?:time to take|take|reminder to|remind me to)\s+', caseSensitive: false), '')
+        .trim();
+  }
+
+  static String guessReminderCategory(String title) {
+    final lower = title.toLowerCase();
+    if (lower.contains('paracetamol') ||
+        lower.contains('tablet') ||
+        lower.contains('pill') ||
+        lower.contains('medicine') ||
+        lower.contains('medication') ||
+        lower.contains('vitamin') ||
+        lower.contains('dose') ||
+        lower.contains('syrup') ||
+        lower.contains('drops')) {
+      return 'Medication';
+    }
+    if (lower.contains('bill') ||
+        lower.contains('electricity') ||
+        lower.contains('recharge') ||
+        lower.contains('rent') ||
+        lower.contains('water bill')) {
+      return 'Bill';
+    }
+    if (lower.contains('birthday') || lower.contains('bday')) {
+      return 'Birthday';
+    }
+    if (lower.contains('assignment') ||
+        lower.contains('homework') ||
+        lower.contains('project') ||
+        lower.contains('submit') ||
+        lower.contains('task')) {
+      return 'Task';
+    }
+    if (lower.contains('gym') ||
+        lower.contains('workout') ||
+        lower.contains('water') ||
+        lower.contains('habit')) {
+      return 'Habit';
+    }
+    return 'Reminder';
+  }
+
   @override
   void initState() {
     super.initState();
     _screenTitle = widget.title;
+
+    // For reminder calls, ALWAYS pre-seed with the reminder purpose so the screen
+    // is NEVER empty, regardless of API response, loading delay, or network glitches.
+    if (widget.callType == 'reminder') {
+      final clean = cleanReminderTitle(widget.title);
+      final cat = guessReminderCategory(clean.isNotEmpty ? clean : widget.title);
+      _items = [
+        {
+          'id': widget.itemId ?? 'reminder_${widget.title.hashCode}',
+          'source': cat.toLowerCase(),
+          'category': cat,
+          'title': clean.isNotEmpty ? clean : widget.title,
+          'subtitle': 'Tap checkbox to mark as completed',
+          'completed': false,
+        }
+      ];
+      _speechScript =
+          'Hello, this call is to remind you: ${clean.isNotEmpty ? clean : widget.title}. Please check the box on your screen once completed, and tap End Call when finished.';
+    }
 
     _tts = FlutterTts();
     _initTts();
@@ -115,8 +182,25 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
             [];
 
         setState(() {
-          _items = fetchedItems;
-          _speechScript = data['speech_script'] as String? ?? '';
+          if (fetchedItems.isNotEmpty) {
+            _items = fetchedItems;
+          } else if (widget.callType == 'reminder' && _items.isEmpty) {
+            final clean = cleanReminderTitle(widget.title);
+            final cat = guessReminderCategory(clean.isNotEmpty ? clean : widget.title);
+            _items = [
+              {
+                'id': widget.itemId ?? 'reminder_${widget.title.hashCode}',
+                'source': cat.toLowerCase(),
+                'category': cat,
+                'title': clean.isNotEmpty ? clean : widget.title,
+                'subtitle': 'Tap checkbox to mark as completed',
+                'completed': false,
+              }
+            ];
+          }
+          if (data['speech_script'] != null && (data['speech_script'] as String).isNotEmpty) {
+            _speechScript = data['speech_script'] as String;
+          }
           if (data['title'] != null && (data['title'] as String).isNotEmpty) {
             _screenTitle = data['title'] as String;
           }
@@ -127,11 +211,35 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
         if (_speechScript.isNotEmpty) {
           _speakScript();
         }
+      } else if (mounted) {
+        setState(() => _isLoading = false);
+        if (_speechScript.isNotEmpty) {
+          _speakScript();
+        }
       }
     } catch (e) {
       debugPrint('[ChecklistCall] Error loading checklist: $e');
       if (mounted) {
-        setState(() => _isLoading = false);
+        setState(() {
+          _isLoading = false;
+          if (widget.callType == 'reminder' && _items.isEmpty) {
+            final clean = cleanReminderTitle(widget.title);
+            final cat = guessReminderCategory(clean.isNotEmpty ? clean : widget.title);
+            _items = [
+              {
+                'id': widget.itemId ?? 'reminder_${widget.title.hashCode}',
+                'source': cat.toLowerCase(),
+                'category': cat,
+                'title': clean.isNotEmpty ? clean : widget.title,
+                'subtitle': 'Tap checkbox to mark as completed',
+                'completed': false,
+              }
+            ];
+          }
+        });
+        if (_speechScript.isNotEmpty) {
+          _speakScript();
+        }
       }
     }
   }
@@ -164,8 +272,18 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
           data: {
             'id': item['id'],
             'source': item['source'],
+            'title': item['title'],
+            'category': item['category'],
           },
         );
+        // Refresh local module providers immediately
+        final cat = (item['category'] as String? ?? '').toLowerCase();
+        final source = (item['source'] as String? ?? '').toLowerCase();
+        ChatIntentBroadcaster.instance.emit(cat.isNotEmpty ? cat : 'reminder');
+        if (source.isNotEmpty && source != cat) {
+          ChatIntentBroadcaster.instance.emit(source);
+        }
+        ChatIntentBroadcaster.instance.emit('timeline');
       } catch (e) {
         debugPrint('[ChecklistCall] Failed to complete item: $e');
       }
@@ -480,7 +598,7 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
 
                 // ── Checklist Items List ─────────────────────────────────────
                 Expanded(
-                  child: _isLoading
+                  child: (_isLoading && _items.isEmpty)
                       ? const Center(
                           child: CircularProgressIndicator(
                             color: AppColors.rosePurple,
@@ -492,24 +610,32 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Icon(
-                                    Icons.task_alt_rounded,
+                                    widget.callType == 'reminder'
+                                        ? Icons.alarm_rounded
+                                        : Icons.task_alt_rounded,
                                     size: 56,
-                                    color: const Color(0xFF10B981)
-                                        .withOpacity(0.8),
+                                    color: widget.callType == 'reminder'
+                                        ? AppColors.rosePurple
+                                        : const Color(0xFF10B981).withOpacity(0.8),
                                   ),
                                   const SizedBox(height: 12),
-                                  const Text(
-                                    'All Caught Up!',
-                                    style: TextStyle(
+                                  Text(
+                                    widget.callType == 'reminder'
+                                        ? _screenTitle
+                                        : 'All Caught Up!',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
                                       color: Colors.white,
                                       fontSize: 18,
                                       fontWeight: FontWeight.bold,
                                     ),
                                   ),
                                   const SizedBox(height: 6),
-                                  const Text(
-                                    'No pending items right now.',
-                                    style: TextStyle(
+                                  Text(
+                                    widget.callType == 'reminder'
+                                        ? 'Tap End Call when finished.'
+                                        : 'No pending items right now.',
+                                    style: const TextStyle(
                                       color: Colors.white60,
                                       fontSize: 14,
                                     ),

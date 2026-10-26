@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:fl_chart/fl_chart.dart';
@@ -7,12 +8,15 @@ import '../../../shared/widgets/extraction_banner.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/network/api_service.dart';
 import '../../../core/constants/app_constants.dart';
+import '../../chat/providers/chat_provider.dart';
 import 'package:intl/intl.dart';
 
 class Expense {
   final String id, category, description;
   final double amount;
   final DateTime spentAt;
+  final String? linkedBillId;
+  final String? linkedPaymentId;
 
   const Expense({
     required this.id,
@@ -20,6 +24,8 @@ class Expense {
     required this.description,
     required this.amount,
     required this.spentAt,
+    this.linkedBillId,
+    this.linkedPaymentId,
   });
 
   factory Expense.fromJson(Map<String, dynamic> j) => Expense(
@@ -28,6 +34,35 @@ class Expense {
     description: j['description'] ?? '',
     amount: (j['amount'] as num).toDouble(),
     spentAt: DateTime.parse(j['spent_at'] ?? DateTime.now().toIso8601String()),
+    linkedBillId: j['linked_bill_id'],
+    linkedPaymentId: j['linked_payment_id'],
+  );
+}
+
+class DailyBudgetInfo {
+  final double amount;
+  final double spent;
+  final double remaining;
+  final double percentageUsed;
+  final bool overBudget;
+  final bool isSet;
+
+  const DailyBudgetInfo({
+    required this.amount,
+    required this.spent,
+    required this.remaining,
+    required this.percentageUsed,
+    required this.overBudget,
+    required this.isSet,
+  });
+
+  factory DailyBudgetInfo.fromJson(Map<String, dynamic> j) => DailyBudgetInfo(
+    amount: (j['amount'] as num?)?.toDouble() ?? 0.0,
+    spent: (j['spent'] as num?)?.toDouble() ?? 0.0,
+    remaining: (j['remaining'] as num?)?.toDouble() ?? 0.0,
+    percentageUsed: (j['percentage_used'] as num?)?.toDouble() ?? 0.0,
+    overBudget: j['over_budget'] ?? false,
+    isSet: j['is_set'] ?? false,
   );
 }
 
@@ -93,6 +128,7 @@ class ExpenseAnalytics {
   final Map<String, double> monthlyTotals;
   final Map<String, double> categoryBreakdown;
   final List<BudgetVsActual> budgetVsActual;
+  final DailyBudgetInfo? dailyBudget;
   final String month;
 
   const ExpenseAnalytics({
@@ -100,6 +136,7 @@ class ExpenseAnalytics {
     required this.monthlyTotals,
     required this.categoryBreakdown,
     required this.budgetVsActual,
+    this.dailyBudget,
     required this.month,
   });
 
@@ -108,6 +145,7 @@ class ExpenseAnalytics {
     monthlyTotals: (j['monthly_totals'] as Map).map((k, v) => MapEntry(k as String, (v as num).toDouble())),
     categoryBreakdown: (j['category_breakdown'] as Map).map((k, v) => MapEntry(k as String, (v as num).toDouble())),
     budgetVsActual: (j['budget_vs_actual'] as List).map((e) => BudgetVsActual.fromJson(e)).toList(),
+    dailyBudget: j['daily_budget'] != null ? DailyBudgetInfo.fromJson(j['daily_budget']) : null,
     month: j['month'] ?? '',
   );
 }
@@ -157,6 +195,24 @@ class _ExpensesScreenState extends ConsumerState<ExpensesScreen> {
     'Education': Color(0xFF1DD1A1),
     'Other': Color(0xFF94A3B8),
   };
+
+  StreamSubscription<String>? _domainChanges;
+
+  @override
+  void initState() {
+    super.initState();
+    _domainChanges = ChatIntentBroadcaster.instance.stream.listen((module) {
+      if ((module == 'expense' || module == 'bill') && mounted) {
+        _invalidateAll();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _domainChanges?.cancel();
+    super.dispose();
+  }
 
   void _invalidateAll() {
     ref.invalidate(expensesProvider);
@@ -692,6 +748,76 @@ class _ExpensesScreenState extends ConsumerState<ExpensesScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (analytics.dailyBudget != null && analytics.dailyBudget!.isSet) ...[
+          GlassCard(
+            margin: const EdgeInsets.only(bottom: 16),
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF00B894).withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Icon(Icons.today_rounded, color: Color(0xFF00B894), size: 18),
+                        ),
+                        const SizedBox(width: 10),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text("Today's Spending Limit", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                            Text('Daily Budget: \u20b9${analytics.dailyBudget!.amount.toStringAsFixed(0)}', style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                          ],
+                        ),
+                      ],
+                    ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text('\u20b9${analytics.dailyBudget!.spent.toStringAsFixed(0)} spent',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 14,
+                            color: analytics.dailyBudget!.overBudget ? AppColors.error : const Color(0xFF00B894),
+                          ),
+                        ),
+                        Text(
+                          analytics.dailyBudget!.overBudget
+                              ? '\u20b9${(analytics.dailyBudget!.spent - analytics.dailyBudget!.amount).toStringAsFixed(0)} OVER LIMIT'
+                              : '\u20b9${analytics.dailyBudget!.remaining.toStringAsFixed(0)} left',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: analytics.dailyBudget!.overBudget ? AppColors.error : Colors.white54,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(
+                    value: (analytics.dailyBudget!.percentageUsed / 100.0).clamp(0.0, 1.0),
+                    color: analytics.dailyBudget!.overBudget
+                        ? AppColors.error
+                        : (analytics.dailyBudget!.percentageUsed >= 80 ? AppColors.warning : const Color(0xFF00B894)),
+                    backgroundColor: Colors.white10,
+                    minHeight: 8,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         if (analytics.budgetVsActual.isEmpty)
           const GlassCard(
             padding: EdgeInsets.all(40),
@@ -865,7 +991,29 @@ class _ExpensesScreenState extends ConsumerState<ExpensesScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(e.description.isNotEmpty ? e.description : '${e.category} Purchase', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
-                        Text(e.category, style: const TextStyle(fontSize: 11, color: Colors.white54)),
+                        Row(
+                          children: [
+                            Text(e.category, style: const TextStyle(fontSize: 11, color: Colors.white54)),
+                            if (e.linkedBillId != null) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFFF6B6B).withValues(alpha: 0.2),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: const Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.link_rounded, size: 10, color: Color(0xFFFF6B6B)),
+                                    SizedBox(width: 2),
+                                    Text('Bill Payment', style: TextStyle(fontSize: 9, color: Color(0xFFFF6B6B), fontWeight: FontWeight.bold)),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
                       ],
                     ),
                   ),

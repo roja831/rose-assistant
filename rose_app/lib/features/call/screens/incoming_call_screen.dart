@@ -80,9 +80,13 @@ class _IncomingCallScreenState extends ConsumerState<IncomingCallScreen> with Si
     try {
       FlutterCallkitIncoming.endAllCalls();
     } catch (_) {}
-    // All incoming reminder and check-in calls must open the interactive ChecklistCallScreen.
-    // Two-way VoiceCallScreen (/call/main) is ONLY shown when the user explicitly makes
-    // a voice call by pressing the voice call button in the app.
+    // If this is a two-way voice call (e.g. user said "call me now" or scheduled a voice call),
+    // open the normal VoiceCallScreen (/call/main).
+    if (widget.callType == 'voice_call' || widget.callType == 'proactive_call') {
+      context.pushReplacement('/call/main');
+      return;
+    }
+    // All incoming reminder and check-in calls open the interactive ChecklistCallScreen.
     final resolvedCallType = (widget.callType == 'check_in' || widget.isBriefing)
         ? 'check_in'
         : 'reminder';

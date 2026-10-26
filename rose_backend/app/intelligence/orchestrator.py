@@ -44,7 +44,7 @@ _MODULE_KEYWORDS = re.compile(
     # Bills / payments
     r"bill|pay|paid|payment|due|electricity|rent|emi|loan|subscription|recharge|"
     # Expenses / money
-    r"spent|bought|expense|cost|price|budget|rupee|rupees|dollar|rs\.|inr|₹|cash|"
+    r"spent|spend|spending|bought|expense|expenses|cost|price|budget|budgets|limit|limits|rupee|rupees|rupa|rupay|dollar|rs\.|inr|₹|cash|"
     # Shopping
     r"shop|buy|order|amazon|flipkart|purchase|cart|"
     # Inventory / stock
@@ -123,7 +123,7 @@ def _contains_multiple_domains(message: str) -> bool:
     text = (message or "").lower()
     domain_patterns = (
         r"\b(task|assignment|homework|deadline|submit|submission)\b",
-        r"\b(tablets?|pills?|medicine|medication|dose|dosage|capsule)\b",
+        r"\b(tablets?|pills?|medicine|medication|dose|dosage|capsule|calcium|vitamin|metformin|atorvastatin|drops?|syrup)\b",
         r"\b(expense|spent|spend|cost|paid|rupees?|dollars?|\$|₹)\b",
         r"\b(bill|electricity|internet bill|rent|emi|recharge)\b",
         r"\b(inventory|stock|groceries|shopping list|need to buy|ran out)\b",
@@ -169,6 +169,8 @@ _RE_CORRECTION_TRIGGER = re.compile(
     r"change\s+the\s+time|"                                   # "change the time"
     r"update\s+(?:it|that)\s+to|"                            # "update that to 500"
     r"not\s+\d|"                                             # "not 2, it's 3"
+    r"(?:the\s+)?amount\s+(?:is|was)\s*|"                    # "amount is 10000"
+    r"it\s+is\s+(?:rupees|rs\.?|inr|₹)?\s*|"                 # "it is rupees 10000"
     r"(?:it|that)\s+(?:was|is|should\s+be)\s*|"              # "it was 5000" / "that was two" / "it is 2"
     r"(?:it'?s|that'?s)\s*(?:actually\s+|wait\s+|no\s+)?|"   # "it's 2" / "it's actually 2"
     r"i\s+(?:said|meant)\s+"
@@ -399,11 +401,11 @@ def detect_correction(
 
     # ── Extract amended amount (money) ────────────────────────────────────
     m_amt = re.search(
-        r"(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)\s*(?:rupees?|rs)?",
+        r"(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees?|rs)?",
         amendment, re.IGNORECASE,
     )
     if m_amt and "due_date" not in update_entities and "date" not in update_entities and (module in ("bill", "expense") or re.search(r"(?:rs\.?|inr|₹|rupees)", amendment, re.IGNORECASE)):
-        amt = float(m_amt.group(1))
+        amt = _clean_amt(m_amt.group(1))
         if amt > 0:
             update_entities["amount"] = amt
 
@@ -463,7 +465,7 @@ def detect_correction(
             "", clean_cand, flags=re.IGNORECASE
         ).strip(" ,.-")
 
-        if clean_cand:
+        if clean_cand and re.search(r"[a-zA-Z]{2,}", clean_cand):
             # If the remainder matches the context item (e.g. "calcium" matches "Calcium Tablets"),
             # keep the authoritative context name.
             if ctx_name and (clean_cand.lower() in ctx_name.lower() or ctx_name.lower() in clean_cand.lower()):
@@ -484,7 +486,7 @@ def detect_correction(
                 else:
                     update_entities["name"] = clean_cand.title()
         elif ctx_name:
-            # Candidate was purely quantity/unit (e.g. "two tablets"), so target is context item
+            # Candidate was purely quantity/unit or numeric amount (e.g. "two tablets", "rupees 10,000"), so target is context item
             update_entities["name"] = ctx_name
     elif ctx_name:
         update_entities["name"] = ctx_name
@@ -638,10 +640,15 @@ _RE_TEMPORAL_MARKER = re.compile(
     re.IGNORECASE,
 )
 
+def _clean_amt(amt_str: str | None) -> float:
+    if not amt_str:
+        return 0.0
+    return float(str(amt_str).replace(",", "").strip())
+
 # Longest/most specific first so "shopping list" wins over "shopping".
 _RE_READ_TARGETS: list[tuple[str, str]] = [
     ("shopping", r"\bshopping(?:\s+list)?\b|\bto\s+buy\b"),
-    ("inventory", r"\binventory\b|\bhome\s+stock\b|\bstock\b|\bgrocer(?:y|ies)\b|\bitems\s+to\s+buy\b"),
+    ("inventory", r"\binventory\b|\bhome\s+stock\b|\bstock\b|\bgrocer(?:y|ies)(?!\s+expenses?)\b|\bitems\s+to\s+buy\b"),
     ("medication", r"\bmedications?\b|\bmeds?\b|\bmedicines?\b|\btablets?\b|"
                    r"\bpills?\b|\bdoses?\b|\bprescription\b"),
     ("bill", r"\bbills?\b|\bdues\b|\brecharges?\b"),
@@ -663,10 +670,108 @@ def detect_read_query(message: str) -> dict | None:
     Returns None whenever the normal semantic pipeline should handle it.
     """
     text = (message or "").strip()
-    if not text or len(text) > 120:
+    if not text or len(text) > 180:
         return None
-    if len(text.split()) > 14:
+    if len(text.split()) > 24:
         return None
+
+    # ── Negative Guards (Queries asking about budget/bill while specifying do not modify/mark) ──
+    # Guard 1: Monthly budget read with "do not change"
+    if re.search(r"\bdo\s+not\s+(?:change|modify|update|overwrite)\b|\bdon'?t\s+(?:change|modify|update|overwrite)\b", text, re.IGNORECASE):
+        if re.search(r"\b(?:budget|spent|spending)\b", text, re.IGNORECASE):
+            return {"module": "expense", "action": "read", "entities": {"is_budget": True, "budget_type": "monthly"}}
+        if re.search(r"\bbill\b", text, re.IGNORECASE):
+            m_bill = re.search(r"\b([a-zA-Z\s]{2,25}?\s+bill)\b", text, re.IGNORECASE)
+            b_name = m_bill.group(1).strip().title() if m_bill else "Bill"
+            b_name = re.sub(r"^(?:how\s+|what\s+|much\s+|is\s+|show\s+|my\s+|the\s+)+", "", b_name, flags=re.I).strip()
+            return {"module": "bill", "action": "read", "entities": {"name": b_name}}
+
+    # Guard 2: Bill read with "do not mark as paid"
+    if re.search(r"\b(?:do\s+not|don'?t)\s+mark\s+(?:it\s+)?(?:as\s+)?paid\b", text, re.IGNORECASE):
+        m_bill = re.search(r"\b([a-zA-Z\s]{2,25}?\s+bill)\b", text, re.IGNORECASE)
+        b_name = m_bill.group(1).strip().title() if m_bill else "Bill"
+        b_name = re.sub(r"^(?:how\s+|what\s+|much\s+|is\s+|show\s+|my\s+|the\s+)+", "", b_name, flags=re.I).strip()
+        return {"module": "bill", "action": "read", "entities": {"name": b_name}}
+
+    # ── Budget Read Queries ──
+    # Guard: Setting/updating budget is a write command, never a read query
+    is_budget_query = bool(re.search(
+        r"\b(?:how\s+much\s+(?:have\s+i\s+spent|did\s+i\s+spend|is\s+left|is\s+remaining)|what\s+is\s+my|check|show|view|am\s+i\s+exceeding)\b",
+        text, re.IGNORECASE
+    ))
+    if not is_budget_query:
+        if (re.search(r"\b(?:set|change|update|increase|reduce|modify)\s+(?:my\s+)?(?:monthly\s+|daily\s+|today(?:'s)?\s+)?(?:budget|spending\s+limit)\b", text, re.IGNORECASE) or
+            re.search(r"\b(?:budget|spending\s+limit)\b.*\b(?:is|to|of)\s+(?:rs\.?|inr|₹)?\s*\d+", text, re.IGNORECASE)):
+            return None
+
+    _MONTHS_PAT = r"january|february|march|april|may|june|july|august|september|october|november|december"
+    # Daily budget
+    if (re.search(r"\b(?:remaining\s+daily\s+budget|how\s+much\s+(?:can|could)\s+i\s+spend\s+today|today(?:'s)?\s+spending\s+limit|how\s+much\s+is\s+left\s+(?:to\s+spend\s+)?today|daily\s+budget\s+remaining|how\s+much\s+is\s+left\s+today)\b", text, re.IGNORECASE) or
+        re.search(r"\bspent\b.*\btoday\b.*(?:how\s+much\s+is\s+left|what\s+is\s+left)", text, re.IGNORECASE)):
+        return {"module": "expense", "action": "read", "entities": {"is_budget": True, "budget_type": "daily"}}
+
+    # Monthly budget
+    if re.search(r"\b(?:what\s+is\s+my\s+(?:monthly\s+)?budget|how\s+much\s+of\s+my\s+(?:monthly\s+)?budget\s+is\s+remaining|am\s+i\s+exceeding\s+my\s+(?:monthly\s+)?budget|monthly\s+budget\s+remaining|how\s+much\s+is\s+left\s+in\s+my\s+(?:monthly\s+)?budget|budget\s+for\s+[a-zA-Z]+|(?:show|check|view)\s+(?:my\s+)?monthly\s+budget|my\s+monthly\s+budget\s*(?:\?|$|is\b.*(?:how\s+much|what)))\b", text, re.IGNORECASE):
+        entities = {"is_budget": True, "budget_type": "monthly"}
+        m_m = re.search(rf"\b({_MONTHS_PAT})\b", text, re.IGNORECASE)
+        if m_m:
+            entities["month"] = m_m.group(1).title()
+        return {"module": "expense", "action": "read", "entities": entities}
+
+    # ── Bill Read Queries ──
+    if re.search(r"\b(?:pending|unpaid)\s+bills?\b|\bbills?\s+(?:to\s+pay|pending|unpaid)\b|\bwhat\s+bills\s+(?:do\s+i\s+)?(?:need|have)\s+to\s+pay\b", text, re.IGNORECASE):
+        return {"module": "bill", "action": "read", "entities": {"status": "pending"}}
+
+    if re.search(r"\b(?:next\s+(?:seven|7)\s+days|this\s+week)\b", text, re.IGNORECASE) and re.search(r"\bbills?\b", text, re.IGNORECASE):
+        return {"module": "bill", "action": "read", "entities": {"due_filter": "next_7_days"}}
+
+    if re.search(r"\bnext\s+month\b", text, re.IGNORECASE) and re.search(r"\bbills?\b", text, re.IGNORECASE):
+        return {"module": "bill", "action": "read", "entities": {"due_filter": "next_month"}}
+
+    if re.search(r"\b(?:history|payments?)\b", text, re.IGNORECASE) and re.search(r"\bbill\b", text, re.IGNORECASE):
+        m_b = re.search(r"\b([a-zA-Z\s]{2,25}?\s+bill)\b", text, re.IGNORECASE)
+        b_name = m_b.group(1).strip().title() if m_b else "Bill"
+        b_name = re.sub(r"^(?:Show\s+|My\s+|The\s+)+", "", b_name, flags=re.I).strip()
+        return {"module": "bill", "action": "read", "entities": {"name": b_name, "history": True}}
+
+    if re.search(r"\b(?:how\s+much\s+is|what\s+is)\s+(?:my\s+)?([a-zA-Z\s]{2,25}?\s+bill)\b", text, re.IGNORECASE):
+        m_b = re.search(r"\b([a-zA-Z\s]{2,25}?\s+bill)\b", text, re.IGNORECASE)
+        b_name = m_b.group(1).strip().title() if m_b else "Bill"
+        b_name = re.sub(r"^(?:Show\s+|My\s+|The\s+)+", "", b_name, flags=re.I).strip()
+        return {"module": "bill", "action": "read", "entities": {"name": b_name}}
+
+    # ── Expense Read Queries ──
+    is_exp_q = (
+        bool(re.search(r"\b(?:expenses?|spending|spent)\b", text, re.IGNORECASE)) and
+        bool(re.search(r"\b(?:show|list|how\s+much|what|biggest|largest|total)\b", text, re.IGNORECASE))
+    )
+    if is_exp_q:
+        entities = {}
+        if re.search(r"\btoday\b", text, re.IGNORECASE):
+            entities["time_frame"] = "today"
+        elif re.search(r"\byesterday\b", text, re.IGNORECASE):
+            entities["time_frame"] = "yesterday"
+        elif re.search(r"\bthis\s+month\b", text, re.IGNORECASE):
+            entities["time_frame"] = "month"
+
+        if re.search(r"\b(?:biggest|largest)\b", text, re.IGNORECASE):
+            entities["biggest"] = True
+
+        m_above = re.search(r"\b(?:above|more\s+than|over|greater\s+than)\s+(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\b", text, re.IGNORECASE)
+        if m_above:
+            entities["min_amount"] = _clean_amt(m_above.group(1))
+
+        m_cat = re.search(r"\b(grocery|groceries|food|transport|fuel|shopping|entertainment|health|education)\s+expenses?\b", text, re.IGNORECASE)
+        if m_cat:
+            cat_map = {"grocery": "Groceries", "groceries": "Groceries", "food": "Food & Dining", "fuel": "Transportation", "transport": "Transportation"}
+            entities["category"] = cat_map.get(m_cat.group(1).lower(), m_cat.group(1).title())
+
+        m_m = re.search(rf"\b({_MONTHS_PAT})\b", text, re.IGNORECASE)
+        if m_m:
+            entities["month"] = m_m.group(1).title()
+
+        return {"module": "expense", "action": "read", "entities": entities}
+
     # Explicit QUERY forms that contain a word we otherwise treat as a verb.
     # These must be checked before the mutation guard.
     if _RE_MEMORY_QUERY.search(text):
@@ -684,7 +789,12 @@ def detect_read_query(message: str) -> dict | None:
         re.IGNORECASE,
     ):
         return {"module": "timeline", "action": "read", "entities": {}}
-    # Shopping / Inventory queries: "what do we need to buy from the store", "check home stock status"
+    # ── Shopping / Inventory queries: "have I bought the oil", "what do we need to buy", "show shopping list" ──
+    if re.search(r"\b(?:have\s+i|did\s+we|did\s+i)\s+bought\b|\bhave\s+i\s+bought\b", text, re.IGNORECASE):
+        from app.intelligence.inventory_parser import clean_canonical_item_name
+        item_raw = re.sub(r"\b(?:have\s+i|did\s+we|did\s+i)\s+(?:bought|purchased)\s+(?:the\s+)?", "", text, flags=re.IGNORECASE).strip(" ?.,")
+        return {"module": "inventory", "action": "query_purchase", "entities": {"name": clean_canonical_item_name(item_raw)}}
+
     if re.search(
         r"\b(?:what\s+(?:all\s+)?(?:things\s+)?(?:do\s+we|do\s+i|should\s+i|i)?\s*(?:need|have)\s+to\s+buy|"
         r"what\s+to\s+buy|things\s+to\s+buy|show\s+(?:my\s+)?shopping\s+list|"
@@ -723,36 +833,20 @@ def detect_read_query(message: str) -> dict | None:
     return None
 
 
-def _read_query_plan(module: str) -> list[dict]:
+def _read_query_plan(module: str, entities: dict | None = None) -> list[dict]:
     return [{
         "status": "READY",
         "rose_intent": "MODULE_ACTION",
         "domain": module.upper(),
         "module": module,
         "action": "read",
-        "entities": {},
+        "entities": entities or {},
     }]
 
 
-# ─── Instant WRITE commands (no LLM at all) ───────────────────────────────────
-# LangExtract costs ~10s on a local 3B model, so the most common commands are
-# recognised deterministically and executed straight away. Anything not matched
-# here falls through to the full semantic pipeline unchanged.
-
-# The verb list is deliberately past-tense-only ("bought", not "buy"): "buy milk"
-# and "order a cab" express FUTURE intent and belong to the shopping list and
-# other modules, whereas "bought 60 snacks" reports money already spent. The
-# module's own money-hint regex already treats "bought" as a spend signal, so
-# leaving it out here meant "bought 60 snacks" fell through to the slow semantic
-# pipeline despite being unambiguous.
-#
-# Note the shape: the amount follows the verb directly ("bought 60 snacks").
-# "bought snacks for 60" is NOT matched - allowing words between the verb and the
-# number makes "bought milk for 2 days" look like a ₹2 expense, which is worse
-# than falling through to the semantic parser.
 _RE_EXPENSE = re.compile(
     r"\b(?:i\s+)?(?:have\s+)?(?:spent|spend|paid|pay|bought|purchased)\s+"
-    r"(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)\s*"
+    r"(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*"
     r"(?:rupees?\s+)?(?:on|for|to)?\s*([a-zA-Z][a-zA-Z\s]{1,30})?",
     re.IGNORECASE,
 )
@@ -762,70 +856,224 @@ _RE_REMIND = re.compile(
 )
 
 
-def detect_write_command(message: str, today: str | None = None) -> dict | None:
+def detect_write_command(message: str, today: str | None = None) -> dict | list[dict] | None:
     """Instant module action for the most common commands. None → LangExtract.
 
     Deliberately narrow: only patterns where the target and the value are
     unambiguous, so a fast path can never mis-file the user's data.
     """
     text = (message or "").strip()
-    if not text or len(text) > 160:
+    if not text or len(text) > 180:
         return None
 
-    # A read query or simple chit-chat is never a write command.
-    if detect_read_query(text):
+    # A read query or simple conversational message is never a write command.
+    if _is_conversational(text) or detect_read_query(text):
+        return None
+
+    # ── Bill Creation Guard: "I received my electricity bill today, but I have not paid it yet" ──
+    if re.search(r"\b(?:have\s+not|haven'?t|not)\s+paid\b|\bunpaid\b", text, re.IGNORECASE) and re.search(r"\bbill\b", text, re.IGNORECASE):
+        m_b = re.search(r"\b([a-zA-Z\s]{2,25}?\s+bill)\b", text, re.IGNORECASE)
+        b_name = m_b.group(1).strip().title() if m_b else "Bill"
+        b_name = re.sub(r"^(?:i\s+received\s+|i\s+got\s+|received\s+|got\s+|show\s+|my\s+|the\s+)+", "", b_name, flags=re.I).strip()
+        m_amt = re.search(r"(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rs)?", text, re.IGNORECASE)
+        amt = _clean_amt(m_amt.group(1)) if m_amt else 0.0
+        return {
+            "module": "bill",
+            "action": "create",
+            "entities": {"name": b_name, "amount": amt, "due_date": "today" if "today" in text.lower() else ""}
+        }
+
+    # ── Budget Setting Commands (Daily & Monthly) ─────────────────────────────
+    # Daily budget: "Set my daily budget to ₹500", "Change today's spending limit to ₹700"
+    m_daily = re.search(r"\b(?:set|change|update)\s+(?:my\s+)?(?:daily\s+budget|today(?:'s)?\s+spending\s+limit|daily\s+spending\s+limit)\s+(?:to|as|is)?\s*(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)", text, re.IGNORECASE)
+    if m_daily:
+        amt = _clean_amt(m_daily.group(1))
+        act = "update" if any(w in text.lower() for w in ("change", "update", "modify")) else "create"
+        return {
+            "module": "expense",
+            "action": act,
+            "entities": {"is_budget": True, "budget_type": "daily", "amount": amt, "date": "today" if "today" in text.lower() else "DEFAULT"}
+        }
+
+    # Category budget: "grocery budget of ₹5,000", "set food budget to ₹4,000"
+    m_cat_b = re.search(r"\b(?:set|change|update|my)?\s*(?:my\s+)?(grocery|groceries|food|travel|shopping|fuel|entertainment|health|utilities|transport)\s+budget\s+(?:of|to|is|for)?\s*(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)", text, re.IGNORECASE)
+    if m_cat_b and not re.search(r"\b(?:spent|bought|paid|expense)\b", text, re.IGNORECASE):
+        raw_c = m_cat_b.group(1).lower()
+        amt = _clean_amt(m_cat_b.group(2))
+        is_day = "daily" in text.lower() or "per day" in text.lower() or "today" in text.lower()
+        cat_map = {"grocery": "Groceries", "groceries": "Groceries", "food": "Food & Dining", "fuel": "Transportation", "transport": "Transportation"}
+        c_name = cat_map.get(raw_c, raw_c.title())
+        act = "update" if any(w in text.lower() for w in ("change", "update", "modify", "increase")) else "create"
+        return {
+            "module": "expense",
+            "action": act,
+            "entities": {
+                "is_budget": True,
+                "budget_type": "daily" if is_day else "monthly",
+                "category": c_name,
+                "amount": amt,
+                "date": "today" if "today" in text.lower() else "DEFAULT"
+            }
+        }
+
+    # Monthly budget: "Set my monthly budget to ₹20,000", "My budget for November is ₹18,000", "Increase my monthly budget by ₹2,000"
+    m_monthly = re.search(r"\b(?:set|change|update|my|increase)\s+(?:my\s+)?(?:monthly\s+budget|budget\s+for\s+([a-zA-Z]+)|budget)\s*(?:by|to|is)?\s*(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)", text, re.IGNORECASE)
+    if m_monthly and not re.search(r"\b(?:spent|bought|paid|expense)\b", text, re.IGNORECASE):
+        month_target = m_monthly.group(1)
+        amt_str = m_monthly.group(2)
+        if not amt_str:
+            m_alt = re.search(r"(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rs)?", text, re.IGNORECASE)
+            amt = _clean_amt(m_alt.group(1)) if m_alt else 0.0
+        else:
+            amt = _clean_amt(amt_str)
+
+        is_rel = "increase" in text.lower() or "by " in text.lower()
+        act = "update" if ("change" in text.lower() or "update" in text.lower() or is_rel) else "create"
+        entities = {"is_budget": True, "budget_type": "monthly", "amount": amt}
+        if is_rel:
+            entities["is_relative"] = True
+        import calendar as _cal
+        if month_target and month_target.lower() in [m.lower() for m in _cal.month_name if m]:
+            entities["month"] = month_target.title()
+        else:
+            m_m = re.search(r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\b", text, re.IGNORECASE)
+            if m_m:
+                entities["month"] = m_m.group(1).title()
+
+        return {
+            "module": "expense",
+            "action": act,
+            "entities": entities
+        }
+
+    # ── Bill Partial / Full Payment ───────────────────────────────────────────
+    # ── Contextual bill payment: "I already paid that today", "paid that today", "paid it today" ──
+    m_ctx_paid = re.search(r"\b(?:i\s+)?(?:have\s+|already\s+)?paid\s+(?:that|it|this|the\s+bill)\b", text, re.IGNORECASE)
+    if m_ctx_paid:
+        m_amt = re.search(r"(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rs)?", text, re.IGNORECASE)
+        amt = _clean_amt(m_amt.group(1)) if m_amt else 0.0
+        return {
+            "module": "bill",
+            "action": "mark_paid",
+            "entities": {"name": "that", "amount": amt}
+        }
+
+    # "I paid ₹2,000 towards my ₹3,000 electricity bill"
+    m_towards = re.search(r"\b(?:paid|pay)\s+(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rs)?\s+towards\s+(?:my\s+)?(?:(?:rs\.?|inr|₹)?\s*\d+(?:,\d+)*(?:\.\d+)?\s*(?:rupees|rs)?\s+)?([a-zA-Z\s]{2,25}?\s+bill)\b", text, re.IGNORECASE)
+    if m_towards:
+        amt = _clean_amt(m_towards.group(1))
+        b_name = m_towards.group(2).strip().title()
+        return {
+            "module": "bill",
+            "action": "mark_paid",
+            "entities": {"name": b_name, "amount": amt}
+        }
+
+    # "paid ₹3,000 for electricity" / "paid 2000 for wifi"
+    m_for_bill = re.search(r"\b(?:paid|pay)\s+(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rs)?\s+(?:for|towards)\s+([a-zA-Z\s]{2,25}?)(?:$|\s+and|\s+bill)", text, re.IGNORECASE)
+    if m_for_bill:
+        raw_b = m_for_bill.group(2).strip().lower()
+        utility_names = ("electricity", "water", "wifi", "internet", "broadband", "gas", "recharge", "rent", "emi", "current")
+        if any(u in raw_b for u in utility_names):
+            amt = _clean_amt(m_for_bill.group(1))
+            b_name = f"{m_for_bill.group(2).strip().title()} Bill" if not raw_b.endswith("bill") else m_for_bill.group(2).strip().title()
+            return {
+                "module": "bill",
+                "action": "mark_paid",
+                "entities": {"name": b_name, "amount": amt}
+            }
+
+    # ── Multi-Expense in single message: "I spent ₹400 on lunch and ₹250 on dinner" ──
+    multi_exps = re.findall(
+        r"(?:(?:spent|spend|paid|pay|bought|purchased)\s+)?(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rs)?\s+(?:on|for)\s+([a-zA-Z\s]{2,25}?)(?=\s+(?:and|\$|₹|rs|paid|spent)|$)",
+        text, re.IGNORECASE
+    )
+    if len(multi_exps) >= 2:
+        actions = []
+        for amt_s, cat_s in multi_exps:
+            actions.append({
+                "module": "expense",
+                "action": "create",
+                "entities": {
+                    "amount": _clean_amt(amt_s),
+                    "category": cat_s.strip().title(),
+                    "description": cat_s.strip().title(),
+                }
+            })
+        return actions
+
+    # Relative date extractor helper
+    def _rel_date(s: str) -> str | None:
+        if re.search(r"\bday\s+before\s+yesterday\b", s, re.IGNORECASE):
+            return "day before yesterday"
+        if re.search(r"\byesterday\b", s, re.IGNORECASE):
+            return "yesterday"
+        if re.search(r"\blast\s+week\b", s, re.IGNORECASE):
+            return "last week"
+        if re.search(r"\btoday\b", s, re.IGNORECASE):
+            return "today"
         return None
 
     # ── Expense: "i have spend 250 on groceries" / "spent 450 on fuel" ──────
     m = _RE_EXPENSE.search(text)
     if m and "?" not in text:
-        amount = float(m.group(1))
+        amount = _clean_amt(m.group(1))
         category = (m.group(2) or "").strip().rstrip(".") or "General"
-        # Guard against "paid the electricity bill" (a bill, not an expense)
-        if amount > 0 and not re.search(r"\bbill\b|\brecharge\b|\bemi\b|\brent\b",
-                                        text, re.IGNORECASE):
+        # Guard against utility bills
+        if amount > 0 and not re.search(r"\b(?:bill|recharge|emi|rent|electricity|water|wifi|broadband|gas)\b", text, re.IGNORECASE):
+            ent = {"amount": amount, "category": category, "description": category}
+            rd = _rel_date(text)
+            if rd:
+                ent["date"] = rd
             return {
                 "module": "expense",
                 "action": "create",
-                "entities": {"amount": amount, "category": category,
-                             "description": category},
+                "entities": ent,
             }
 
     # ── Expense with "for X rupees/rs": "bought snacks for 60 rupees", "had lunch for 180 rs"
-    m_exp_for = re.search(r"\b(?:i\s+)?(?:have\s+)?(?:bought|had|spent|paid)\s+([a-zA-Z\s]{2,25}?)\s+for\s+(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)\s*(?:rupees|rs)?\b", text, re.IGNORECASE)
-    if m_exp_for and not re.search(r"\bbill\b|\brecharge\b|\brent\b|\bemi\b", text, re.IGNORECASE):
+    m_exp_for = re.search(r"\b(?:i\s+)?(?:have\s+)?(?:bought|had|spent|paid)\s+([a-zA-Z\s]{2,25}?)\s+for\s+(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rs)?\b", text, re.IGNORECASE)
+    if m_exp_for and not re.search(r"\b(?:bill|recharge|rent|emi|electricity|water|wifi|broadband|gas)\b", text, re.IGNORECASE):
         cat = m_exp_for.group(1).strip().title()
-        amt = float(m_exp_for.group(2))
+        amt = _clean_amt(m_exp_for.group(2))
         if amt > 0:
+            ent = {"amount": amt, "category": cat, "description": cat}
+            rd = _rel_date(text)
+            if rd:
+                ent["date"] = rd
             return {
                 "module": "expense",
                 "action": "create",
-                "entities": {"amount": amt, "category": cat, "description": cat}
+                "entities": ent
             }
 
     # ── Expense add-on: "Add another 80 rupees for vegetables" / "record 150 for food"
     m_exp_add = re.search(
         r"\b(?:add|record|log)\s+(?:another\s+)?(?:an?\s+)?(?:rs\.?|inr|₹)?\s*"
-        r"(\d+(?:\.\d+)?)\s*(?:rupees?|rs)?\s*(?:expense\s*)?(?:for\s+|on\s+)?"
+        r"(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees?|rs)?\s*(?:expense\s*)?(?:for\s+|on\s+)?"
         r"([a-zA-Z][a-zA-Z\s]{1,30})?",
         text,
         re.IGNORECASE,
     )
-    if m_exp_add and not re.search(r"\bbill\b|\brecharge\b|\brent\b|\bemi\b", text, re.IGNORECASE):
-        amt = float(m_exp_add.group(1))
+    if m_exp_add and not re.search(r"\b(?:bill|recharge|rent|emi|electricity|water|wifi|broadband|gas)\b", text, re.IGNORECASE):
+        amt = _clean_amt(m_exp_add.group(1))
         cat = (m_exp_add.group(2) or "General").strip().rstrip(".")
         cat = re.sub(r"^(?:expense\s+)?for\s+", "", cat, flags=re.IGNORECASE).strip()
         cat = re.sub(r"^expense(?:\s+for)?\s*", "", cat, flags=re.IGNORECASE).strip() or "General"
         if amt > 0:
+            ent = {"amount": amt, "category": cat.title(), "description": cat.title()}
+            rd = _rel_date(text)
+            if rd:
+                ent["date"] = rd
             return {
                 "module": "expense",
                 "action": "create",
-                "entities": {"amount": amt, "category": cat.title(), "description": cat.title()}
+                "entities": ent
             }
 
     # ── Expense deletion with amount/category to avoid deleting a nearby row
     m_exp_delete = re.search(
-        r"\b(?:delete|remove)\s+(?:the\s+)?(?:rs\.?\s*|₹\s*)?(\d+(?:\.\d+)?)\s*"
+        r"\b(?:delete|remove)\s+(?:the\s+)?(?:rs\.?\s*|₹\s*)?(\d+(?:,\d+)*(?:\.\d+)?)\s*"
         r"(?:rupees?|rs)?\s+([a-zA-Z][a-zA-Z\s]{1,24}?)\s+expense\b",
         text,
         re.IGNORECASE,
@@ -835,14 +1083,14 @@ def detect_write_command(message: str, today: str | None = None) -> dict | None:
             "module": "expense",
             "action": "delete",
             "entities": {
-                "amount": float(m_exp_delete.group(1)),
+                "amount": _clean_amt(m_exp_delete.group(1)),
                 "category": m_exp_delete.group(2).strip().title(),
             },
         }
 
     # Manglish amount-first report: "Innu 150 rupa foodinu spend cheythu".
     m_manglish_spend = re.search(
-        r"\b(?:innu\s+)?(\d+(?:\.\d+)?)\s*(?:rupa(?:y)?|rupees?)\s+"
+        r"\b(?:innu\s+)?(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupa(?:y)?|rupees?)\s+"
         r"([a-zA-Z]+?)(?:inu|ilekku|il)?\s+spend\s+cheythu\b",
         text,
         re.IGNORECASE,
@@ -853,7 +1101,7 @@ def detect_write_command(message: str, today: str | None = None) -> dict | None:
             "module": "expense",
             "action": "create",
             "entities": {
-                "amount": float(m_manglish_spend.group(1)),
+                "amount": _clean_amt(m_manglish_spend.group(1)),
                 "category": category,
                 "description": category,
             },
@@ -875,41 +1123,67 @@ def detect_write_command(message: str, today: str | None = None) -> dict | None:
             "entities": {"name": raw_med.title() or "Medication", "status": "taken"}
         }
 
-    # ── Bill Payment: "I paid the electricity bill 1450 rupees" / "house rent is paid"
-    bill_payment_match = re.search(
-        r"\b(?:paid|pay)\s+(?:the\s+|my\s+)?([a-zA-Z\s]{2,30}?(?:bill|rent|recharge|emi|wifi|broadband|electricity|water|gas))\b|\b([a-zA-Z\s]{2,30}?(?:bill|rent|recharge|emi))\s+(?:is\s+)?paid\b",
-        text,
-        re.IGNORECASE,
+    # ── Bill Payment & Bill Creation ──────────────────────────────────────────
+    _KNOWN_BILLS = (
+        r"home\s+rent|house\s+rent|room\s+rent|flat\s+rent|office\s+rent|apartment\s+rent|rent|"
+        r"current\s+bill|electricity(?:\s+bill)?|water\s+bill|wifi(?:\s+bill)?|internet(?:\s+bill)?|"
+        r"phone\s+bill|telephone\s+bill|broadband(?:\s+bill)?|gas\s+bill|mobile\s+recharge|dth(?:\s+recharge)?|"
+        r"credit\s+card(?:\s+bill)?|maintenance(?:\s+bill)?|emi|bill"
     )
-    if bill_payment_match:
-        m_amt = re.search(r"(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)\s*(?:rupees|rs)?", text, re.IGNORECASE)
-        amount = float(m_amt.group(1)) if m_amt and m_amt.group(1) else 0.0
-        explicit_paid_status = bool(re.search(r"\b(?:is|was|has)\s+paid\b", text, re.IGNORECASE))
-        if amount > 0 or explicit_paid_status:
-            b_name = re.sub(r"\b(?:i\s+)?(?:have\s+)?(?:paid|pay)\s+(?:the\s+|my\s+)?", "", text, flags=re.IGNORECASE)
-            b_name = re.sub(r"(?:rs\.?|inr|₹)?\s*\d+(?:\.\d+)?\s*(?:rupees|rs)?", "", b_name, flags=re.IGNORECASE)
-            b_name = re.sub(r"\b(?:is\s+)?paid\b", "", b_name, flags=re.IGNORECASE)
-            b_name = re.sub(r"\b(?:for\s+this\s+month|today|now)\b", "", b_name, flags=re.IGNORECASE)
-            b_name = re.sub(r"\s+", " ", b_name).strip(" ,.-")
+    m_bill_match = re.search(rf"\b({_KNOWN_BILLS})\b", text, re.IGNORECASE)
+    if m_bill_match:
+        b_name = m_bill_match.group(1).strip().title()
+        if not b_name.lower().endswith("bill") and b_name.lower() in ("electricity", "water", "wifi", "internet", "broadband", "gas", "current"):
+            b_name = f"{b_name} Bill"
+
+        m_amt = re.search(
+            r"(?:rs\.?|inr|₹)\s*(\d+(?:,\d+)*(?:\.\d+)?)|"
+            r"(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rs\b)|"
+            r"\b(?:amount(?:\s+of)?|for|sum\s+of)\s+(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)|"
+            r"\bof\s+(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\b",
+            text, re.IGNORECASE,
+        )
+        amt = 0.0
+        if m_amt:
+            val_s = m_amt.group(1) or m_amt.group(2) or m_amt.group(3) or m_amt.group(4)
+            if val_s:
+                amt = _clean_amt(val_s)
+
+        is_future_or_unpaid = bool(re.search(r"\b(?:need\s+to|have\s+to|want\s+to|must|will|tomorrow|remind|due|should|upcoming|pay)\b", text, re.IGNORECASE))
+        is_paid_status = bool(re.search(r"\b(?:i\s+)?(?:have\s+|already\s+)?paid\b|\b(?:is|was|has\s+been)\s+paid\b", text, re.IGNORECASE))
+
+        # Only mark as paid if explicitly paid and NOT a future / obligation statement
+        if not is_future_or_unpaid and is_paid_status:
+            if amt > 0 or bool(re.search(r"\b(?:is|was|has\s+been)\s+paid\b", text, re.IGNORECASE)):
+                return {
+                    "module": "bill",
+                    "action": "mark_paid",
+                    "entities": {"name": b_name, "amount": amt}
+                }
+            return None
+
+        # Extract due date if present (e.g. "on October 10", "due on 15th", "by Friday", "tomorrow", "today")
+        b_due = ""
+        if re.search(r"\btomorrow\b", text, re.IGNORECASE):
+            b_due = "tomorrow"
+        elif re.search(r"\btoday\b", text, re.IGNORECASE):
+            b_due = "today"
+        else:
+            m_due = re.search(
+                r"\b(?:is\s+due(?:\s+on|\s+by)?|due\s+on|due\s+by|due|on|by|before)\s+"
+                r"([a-zA-Z0-9\s]+?)(?:$|\s+of\s+|\s+it\s+is|\s+rs|\s+rupees|\s+amount)",
+                text, re.IGNORECASE
+            )
+            if m_due:
+                b_due = re.sub(r"^(?:on|by|before)\s+", "", m_due.group(1).strip(), flags=re.IGNORECASE).strip()
+
+        has_amt_or_due = amt > 0 or bool(b_due) or is_future_or_unpaid or bool(re.search(r"\b(due|tomorrow|today|reminder|pay)\b", text, re.IGNORECASE))
+        if has_amt_or_due and not is_paid_status:
             return {
                 "module": "bill",
-                "action": "mark_paid",
-                "entities": {"name": b_name.title() or "Bill", "amount": amount}
+                "action": "create",
+                "entities": {"name": b_name, "amount": amt, "due_date": b_due}
             }
-
-    # ── Bill Creation: "my house rent of 15000 is due on 1st", "electricity bill due on the 25th 1450 rupees"
-    if re.search(r"\b(rent|electricity|water|wifi|broadband|recharge|emi|bill)\b", text, re.IGNORECASE) and re.search(r"\b(due|of\s+\d+|\d+\s*(?:rupees|rs|inr|₹))\b", text, re.IGNORECASE) and not re.search(r"\b(?:is\s+)?paid\b", text, re.IGNORECASE):
-        m_amt = re.search(r"(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)\s*(?:rupees|rs)?|\bof\s+(\d+)\b", text, re.IGNORECASE)
-        b_amt = float(m_amt.group(1) or m_amt.group(2)) if m_amt else 0.0
-        m_due = re.search(r"\b(?:due\s+on|due\s+by|is\s+due)\s+([a-zA-Z0-9\s]+?)(?:$|\s+of\s+|\s+\d)", text, re.IGNORECASE)
-        b_due = m_due.group(1).strip() if m_due else ""
-        m_name = re.search(r"\b(?:my\s+)?([a-zA-Z\s]{2,25}?(?:rent|bill|recharge|emi|wifi|broadband|electricity|water|gas))\b", text, re.IGNORECASE)
-        b_name = m_name.group(1).strip().title() if m_name else "Bill"
-        return {
-            "module": "bill",
-            "action": "create",
-            "entities": {"name": b_name, "amount": b_amt, "due_date": b_due}
-        }
 
     # ── Calendar / Appointment Cancel: "cancel my appointment on Thursday"
     if re.search(r"\b(?:cancel|delete|remove)\s+(?:my\s+)?(appointment|meeting|event|reservation)\b", text, re.IGNORECASE):
@@ -933,38 +1207,20 @@ def detect_write_command(message: str, today: str | None = None) -> dict | None:
         if med_name:
             return {"module": "medication", "action": "delete", "entities": {"name": med_name}}
 
-    # Quantity corrections to a shopping-list item should mutate its existing
-    # inventory row, not create a task or a second row.
-    m_inventory_qty = re.search(
-        r"\b(?:add|change|set|make)\s+(one|two|three|four|five|\d+)\s+"
-        r"(packets?|pkts?|pieces?|bottles?|boxes?|kgs?|kg|grams?|g)\s+of\s+"
-        r"([a-zA-Z]+)(?:\s+instead\s+of\s+(?:one|\d+))?\b",
-        text,
-        re.IGNORECASE,
+    # ── Household Shopping & Home Inventory (Full NL Understanding) ───────────
+    _inv_signals = (
+        r"\b(?:out\s+of|running\s+low|almost\s+finished|no\s+.+\s+left|completely\s+out|"
+        r"shopping\s+list|to\s+buy|need\s+to\s+buy|want\s+to\s+buy|buy\s+\d+|buy\s+[a-z]+|"
+        r"need\s+\d+|need\s+[a-z]+|purchase\s+\d+|purchase\s+[a-z]+|"
+        r"we\s+need|i\s+need|add\s+.+\s+to\s+(?:my\s+)?(?:shopping\s+)?list|we\s+have\s+\d+|"
+        r"we\s+used\s+\d+|only\s+\d+.+left|i\s+bought|we\s+bought|remove\s+.+\s+from\s+(?:my\s+)?(?:shopping\s+)?list|"
+        r"change\s+(?:the\s+)?[a-z\s]+(?:\s+quantity)?\s+to\s+\d+)\b"
     )
-    if m_inventory_qty and re.search(r"\binstead\s+of\b", text, re.IGNORECASE):
-        qty = _parse_num(m_inventory_qty.group(1)) or 1
-        return {
-            "module": "inventory",
-            "action": "update",
-            "entities": {
-                "name": m_inventory_qty.group(3).title(),
-                "quantity_to_buy": float(qty),
-                "quantity": 0.0,
-                "unit": m_inventory_qty.group(2).lower(),
-                "status": "to_buy",
-            },
-        }
-
-    m_inventory_delete = re.search(
-        r"\b(?:remove|delete)\s+(?:the\s+)?([a-zA-Z][a-zA-Z\s]{0,30}?)\s+"
-        r"(?:from\s+)?(?:my\s+)?(?:shopping\s+)?list\b",
-        text,
-        re.IGNORECASE,
-    )
-    if m_inventory_delete:
-        item_name = re.sub(r"\s+from(?:\s+the)?$", "", m_inventory_delete.group(1).strip(), flags=re.IGNORECASE)
-        return {"module": "inventory", "action": "delete", "entities": {"name": item_name.title()}}
+    if re.search(_inv_signals, text, re.IGNORECASE) and not re.search(r"\b(?:rupees|rs|inr|₹|medicine|medication|tablet|bill|task|appointment)\b", text, re.IGNORECASE):
+        from app.intelligence.inventory_parser import parse_inventory_utterance
+        inv_actions = parse_inventory_utterance(text)
+        if inv_actions:
+            return inv_actions if len(inv_actions) > 1 else inv_actions[0]
 
     m_task_delete = re.search(
         r"\b(?:delete|remove|cancel)\s+(?:the\s+)?(.+?)\s+task\b|"
@@ -1076,6 +1332,65 @@ def detect_write_command(message: str, today: str | None = None) -> dict | None:
             "action": "complete",
             "entities": {"name": raw_items.title(), "status": "restocked"}
         }
+    # ── Recurring Task / Habit / Attendance / Submission ─────────────────────
+    # "remind me to mark attendance daily at 10 p.m.", "submit attendance daily at 10 p.m.",
+    # "mark attendance on Monday, Tuesday, Wednesday at 10 pm", "remind me to submit attendance everyday at 10 pm"
+    _is_med_kw = bool(re.search(r"\b(medicine|tablet|pill|paracetamol|aspirin|calcium|vitamin|capsule|dose|dosage|mg|ml|medication|drug|prescribe)\b", text, re.IGNORECASE))
+    _has_rec_signal = bool(re.search(r"\b(?:daily|everyday|every\s+day|every\s+(?:morning|evening|night|afternoon))\b", text, re.IGNORECASE))
+    _has_weekdays = bool(re.search(r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", text, re.IGNORECASE))
+
+    if (_has_rec_signal or _has_weekdays) and not _is_med_kw and not re.search(r"\b(?:bill|rent|electricity|water|wifi|spent|expense)\b", text, re.IGNORECASE):
+        # Extract time if present
+        t_str = "06:00"
+        tm = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)\b", text, re.IGNORECASE)
+        if tm:
+            hour = int(tm.group(1))
+            minute = int(tm.group(2) or 0)
+            suffix = tm.group(3).lower().replace(".", "")
+            if suffix == "pm" and hour != 12:
+                hour += 12
+            elif suffix == "am" and hour == 12:
+                hour = 0
+            t_str = f"{hour:02d}:{minute:02d}"
+        else:
+            tm2 = re.search(r"\bat\s+(\d{1,2})(?::(\d{2}))?\b", text, re.IGNORECASE)
+            if tm2:
+                hour = int(tm2.group(1))
+                if 1 <= hour <= 7:
+                    hour += 12
+                t_str = f"{hour:02d}:{int(tm2.group(2) or 0):02d}"
+            elif "attendance" in text.lower():
+                t_str = "22:00"
+
+        # Extract recurrence rule
+        m_w = re.findall(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", text, re.IGNORECASE)
+        if m_w:
+            rec_rule = ", ".join(dict.fromkeys(w.capitalize() for w in m_w))
+        else:
+            rec_rule = "daily"
+
+        # Clean title
+        clean_t = re.sub(r"^(?:please\s+)?(?:remind\s+me\s+to\s+|i\s+need\s+to\s+|i\s+have\s+to\s+|must\s+|can\s+you\s+remind\s+me\s+to\s+)", "", text, flags=re.IGNORECASE)
+        clean_t = re.sub(r"\b(?:daily|everyday|every\s+day)\b", "", clean_t, flags=re.IGNORECASE)
+        clean_t = re.sub(r"\b(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?:\s*(?:,|and)\s*(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))*\b", "", clean_t, flags=re.IGNORECASE)
+        clean_t = re.sub(r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?\b", "", clean_t, flags=re.IGNORECASE)
+        clean_t = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)\b", "", clean_t, flags=re.IGNORECASE)
+        clean_t = re.sub(r"\b[ap]\.?m\.?\b", "", clean_t, flags=re.IGNORECASE)
+        clean_t = re.sub(r"\s+", " ", clean_t).strip(" ,.-")
+
+        if clean_t and len(clean_t) >= 3:
+            return {
+                "module": "task",
+                "action": "create",
+                "entities": {
+                    "title": clean_t.title(),
+                    "time": t_str,
+                    "is_recurring": True,
+                    "recurrence_rule": rec_rule,
+                    "category": "Work" if "attendance" in clean_t.lower() else "Routine",
+                }
+            }
+
     m = _RE_REMIND.search(text)
     if m:
         body = m.group(1).strip().rstrip(".")
@@ -1160,94 +1475,66 @@ def detect_write_command(message: str, today: str | None = None) -> dict | None:
     has_med_keyword = bool(re.search(rf"\b({med_keywords})\b", text, re.IGNORECASE))
     has_dosage = bool(re.search(r"\b\d+\s*(?:mg|ml|mcg|iu)\b", text, re.IGNORECASE))
     if has_med_keyword or has_dosage:
-        has_take = bool(re.search(r"\b(?:take|have|consume|drink|inject|remind\s+(?:me\s+)?to\s+take|need\s+to\s+take|schedule|must\s+take)\b", text, re.IGNORECASE))
-        has_time = bool(re.search(r"\b(\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?))\b", text, re.IGNORECASE))
+        # Check deletion
+        if re.search(r"\b(?:delete|remove|stop\s+taking|cancel)\b", text, re.IGNORECASE):
+            from app.intelligence.medication_schedule import extract_medication_name
+            med_name = extract_medication_name(text) or "Medication"
+            return {
+                "module": "medication",
+                "action": "delete",
+                "entities": {"name": med_name},
+            }
+
+        # Check mark taken / logged
+        if re.search(r"\b(?:took|taken|mark\s+.*as\s+taken)\b", text, re.IGNORECASE):
+            from app.intelligence.medication_schedule import extract_medication_name
+            med_name = extract_medication_name(text) or "Medication"
+            return {
+                "module": "medication",
+                "action": "complete",
+                "entities": {"name": med_name},
+            }
+
+        has_take = bool(re.search(r"\b(?:take|takes|taking|have|consume|drink|inject|remind|schedule|must|need|prescribe)\b", text, re.IGNORECASE))
+        has_time = bool(re.search(r"\b(?:at\s+\d{1,2}|\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?)|morning|evening|night|afternoon|daily|weekly|everyday|every)\b", text, re.IGNORECASE))
         if has_take or has_time:
-            freq = "daily"
-            if re.search(r"\btwice\s+(?:a\s+)?day\b|\b2\s+times\s+(?:a\s+)?day\b", text, re.IGNORECASE):
-                freq = "twice daily"
-            elif re.search(r"\bthree\s+times\s+(?:a\s+)?day\b|\bthrice\s+(?:a\s+)?day\b", text, re.IGNORECASE):
-                freq = "thrice daily"
-            elif re.search(r"\bweekly\b|\bevery\s+week\b", text, re.IGNORECASE):
-                freq = "weekly"
-            elif re.search(r"\beveryday\b|\bdaily\b|\bevery\s+day\b", text, re.IGNORECASE):
-                freq = "daily"
+            from app.intelligence.medication_schedule import parse_schedule_metadata, extract_medication_name
+            sched = parse_schedule_metadata(text)
+            med_name = extract_medication_name(text, sched)
+            if not med_name:
+                med_name = "Medication"
 
-            times = []
-            for tm in re.finditer(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.?|p\.m\.?)?\b", text, re.IGNORECASE):
-                hr = int(tm.group(1))
-                mn = int(tm.group(2) or 0)
-                sfx = (tm.group(3) or "").lower().replace(".", "")
-                if sfx:
-                    if sfx == "pm" and hr != 12:
-                        hr += 12
-                    elif sfx == "am" and hr == 12:
-                        hr = 0
-                    times.append(f"{hr:02d}:{mn:02d}")
-                elif "morning" in text.lower() and hr <= 12:
-                    times.append(f"{hr:02d}:{mn:02d}")
-                elif ("night" in text.lower() or "evening" in text.lower()) and hr < 12:
-                    times.append(f"{hr+12:02d}:{mn:02d}")
-
-            formatted_time = times[0] if times else "08:00"
-
-            dosage = "1 tablet"
-            m_dose = re.search(r"\b(\d+(?:\.\d+)?\s*(?:mg|ml|mcg|iu|tablets?|pills?|capsules?|drops?|spoons?|puffs?))\b", text, re.IGNORECASE)
-            if m_dose:
-                dosage = m_dose.group(1)
-            elif re.search(r"\btablets?\b", text, re.IGNORECASE):
-                dosage = "1 tablet"
-            elif re.search(r"\bpills?\b", text, re.IGNORECASE):
-                dosage = "1 pill"
-            elif re.search(r"\bcapsules?\b", text, re.IGNORECASE):
-                dosage = "1 capsule"
-            elif re.search(r"\bsyrups?\b", text, re.IGNORECASE):
-                dosage = "1 spoon"
-
-            instructions = []
-            if re.search(r"\bafter\s+(?:food|meals?|lunch|dinner|breakfast)\b", text, re.IGNORECASE):
-                m_inst = re.search(r"\b(after\s+(?:food|meals?|lunch|dinner|breakfast))\b", text, re.IGNORECASE)
-                if m_inst: instructions.append(m_inst.group(1).lower())
-            elif re.search(r"\bbefore\s+(?:food|meals?|lunch|dinner|breakfast)\b", text, re.IGNORECASE):
-                m_inst = re.search(r"\b(before\s+(?:food|meals?|lunch|dinner|breakfast))\b", text, re.IGNORECASE)
-                if m_inst: instructions.append(m_inst.group(1).lower())
-            if re.search(r"\bwith\s+(?:water|milk)\b", text, re.IGNORECASE):
-                m_inst = re.search(r"\b(with\s+(?:water|milk))\b", text, re.IGNORECASE)
-                if m_inst: instructions.append(m_inst.group(1).lower())
-
-            inst_str = ", ".join(instructions) if instructions else None
-
-            name_clean = text
-            name_clean = re.sub(
-                r"\b(?:i\s+)?(?:need\s+to|have\s+to|want\s+to|must|remind\s+(?:me\s+)?to|please)?\s*(?:take|have|consume|drink|schedule)\b",
-                "", name_clean, flags=re.IGNORECASE
-            )
-            name_clean = re.sub(r"\b(?:everyday|daily|every\s+day|weekly|twice\s+a\s+day|thrice\s+a\s+day)\b", "", name_clean, flags=re.IGNORECASE)
-            name_clean = re.sub(r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?)?\b", "", name_clean, flags=re.IGNORECASE)
-            name_clean = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?)\b", "", name_clean, flags=re.IGNORECASE)
-            if inst_str:
-                for inst in instructions:
-                    name_clean = re.sub(re.escape(inst), "", name_clean, flags=re.IGNORECASE)
-            name_clean = re.sub(r"\b(?:my|the|a|an|to)\b", "", name_clean, flags=re.IGNORECASE)
-            if dosage and dosage.lower() in name_clean.lower():
-                name_clean = re.sub(re.escape(dosage), "", name_clean, flags=re.IGNORECASE)
-            name_clean = re.sub(r"^\d+\s+", "", name_clean)
-            name_clean = re.sub(r"\s+", " ", name_clean).strip(" ,.-")
-
-            if not name_clean:
-                name_clean = "Medication"
-            else:
-                name_clean = name_clean.title()
+            dosage_str = sched.get("dosage", "")
+            if not dosage_str:
+                d_parts = []
+                if sched.get("strength"):
+                    d_parts.append(sched["strength"])
+                qty = sched.get("dose_quantity", "1")
+                unit = sched.get("dose_unit", "tablet")
+                d_parts.append(f"{qty} {unit}")
+                dosage_str = ", ".join(d_parts)
 
             return {
                 "module": "medication",
                 "action": "create",
                 "entities": {
-                    "name": name_clean,
-                    "dosage": dosage,
-                    "time": formatted_time,
-                    "frequency": freq,
-                    "instructions": inst_str,
+                    "name": med_name,
+                    "dosage": dosage_str,
+                    "strength": sched.get("strength"),
+                    "dosage_form": sched.get("dosage_form"),
+                    "dose_quantity": sched.get("dose_quantity", "1"),
+                    "dose_unit": sched.get("dose_unit"),
+                    "route": sched.get("route"),
+                    "site": sched.get("site"),
+                    "time": sched.get("time", "09:00"),
+                    "frequency": sched.get("frequency", "daily"),
+                    "recurrence_rule": sched.get("recurrence_rule", "daily"),
+                    "days": sched.get("days"),
+                    "specific_dates": sched.get("specific_dates"),
+                    "food_instruction": sched.get("food_instruction"),
+                    "food_timing": sched.get("food_timing"),
+                    "stock_quantity": sched.get("stock_quantity"),
+                    "instructions": None,
                 },
             }
 
@@ -1346,77 +1633,13 @@ def detect_write_command(message: str, today: str | None = None) -> dict | None:
         }
 
     # ── Grocery / Inventory: checked BEFORE bill so "I need three packets of milk" never hits bill
-    is_finished = bool(re.search(r"\b(finished|theernnu|over|out\s+of\s+stock|empty|ran\s+out)\b", text, re.IGNORECASE))
-    if bool(re.search(r"\b(assignment|homework|project|presentation|report|task|paper|thesis|exam)\b", text, re.IGNORECASE)):
-        is_finished = False
-    is_to_buy = bool(re.search(r"\b(?:i\s+)?(?:need\s+to\s+|want\s+to\s+)?buy\b|\bto\s+buy\b|\badd\b.*?\b(?:shopping|inventory|to\s+buy|list)\b", text, re.IGNORECASE))
-    # Also "I need X packets/kg/bottles of Y" without "bill" context
-    is_grocery_need = bool(
-        re.search(
-            r"\b(?:i\s+)?(?:need|want|get)\s+(?:\d+\s+|one\s+|two\s+|three\s+|four\s+|five\s+|six\s+|seven\s+|eight\s+|nine\s+|ten\s+)?"
-            r"(?:packets?|kgs?|kilos?|grams?|gms?|liters?|litres?|ltrs?|bottles?|boxes?|cans?|bags?|pieces?|pcs?|pkts?)\s+(?:of\s+)?[a-zA-Z]",
-            text, re.IGNORECASE
-        ) and not re.search(r"\bbill\b", text, re.IGNORECASE)
-    )
-    if is_finished or is_to_buy or is_grocery_need:
-        try:
-            status = "out_of_stock" if is_finished else "to_buy"
-            units_list = [
-                "packets", "packet", "pkts", "pkt", "kilograms", "kilogram", "kgs", "kg", "kilos", "kilo",
-                "grams", "gram", "gms", "gm", "g", "liters", "liter", "litres", "litre", "ltrs", "ltr", "l",
-                "bottles", "bottle", "boxes", "box", "cans", "can", "bags", "bag",
-                "pieces", "piece", "pcs"
-            ]
-            sorted_u = sorted(units_list, key=len, reverse=True)
-            u_re = "|".join(sorted_u)
-            num_w = r"\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|half|dozen"
-            w_map = {
-                "one": 1.0, "two": 2.0, "three": 3.0, "four": 4.0, "five": 5.0,
-                "six": 6.0, "seven": 7.0, "eight": 8.0, "nine": 9.0, "ten": 10.0,
-                "half": 0.5, "dozen": 12.0
-            }
-
-            # Check for multiple items (e.g. "two packets of place three packets of biscuit and 5 packets of milk")
-            matches = list(re.finditer(rf"\b({num_w})\s+(?:({u_re})\s+(?:of\s+)?)?([a-zA-Z]+)", text, re.IGNORECASE))
-            if len(matches) >= 2:
-                multi_actions = []
-                for m in matches:
-                    q_raw = m.group(1).lower()
-                    qty = w_map.get(q_raw, float(q_raw) if q_raw.replace('.', '', 1).isdigit() else 1.0)
-                    unit = m.group(2).lower() if m.group(2) else "packets"
-                    name = m.group(3).strip().title()
-                    if name.lower() in ("of", "the", "a", "an", "to", "buy", "packets", "items"):
-                        continue
-                    multi_actions.append({
-                        "module": "inventory",
-                        "action": "create",
-                        "entities": {
-                            "name": name,
-                            "quantity": 0.0 if status == "to_buy" else qty,
-                            "quantity_to_buy": qty if status == "to_buy" else 0.0,
-                            "unit": unit,
-                            "status": status,
-                        },
-                    })
-                if len(multi_actions) >= 2:
-                    return multi_actions
-
-            from app.intelligence.canonical import clean_inventory_specs
-            parsed = clean_inventory_specs(text, status)
-            if parsed and parsed["name"] and parsed["name"].lower() not in ("item", "something", "shopping", "products"):
-                return {
-                    "module": "inventory",
-                    "action": "create",
-                    "entities": {
-                        "name": parsed["name"],
-                        "quantity": parsed.get("quantity", 0.0),
-                        "quantity_to_buy": parsed.get("quantity_to_buy", 1.0),
-                        "unit": parsed.get("unit") or "units",
-                        "status": parsed.get("status", status),
-                    },
-                }
-        except Exception:
-            pass
+    try:
+        from app.intelligence.inventory_parser import parse_inventory_utterance
+        inv_actions = parse_inventory_utterance(text)
+        if inv_actions:
+            return inv_actions if len(inv_actions) > 1 else inv_actions[0]
+    except Exception as _e:
+        logger.debug(f"[ORCHESTRATOR] Inventory parser error: {_e}")
 
     # ── Bill Creation: requires BOTH the word "bill" AND a numeric amount
     # "I need to pay the electricity bill 1450 rupees" ✓
@@ -1549,9 +1772,20 @@ async def understand(
     # ── STAGE-1 GEMMA DIRECT EXTRACTION: Routines & Medications ─────────────
     # When Gemma confidently identifies a routine or medication, extract directly
     # without paying 10s for LangExtract or risking Ollama hallucinations.
-    if (stage1.intent in ("CREATE_ROUTINE", "CREATE_MEDICATION")
-            and stage1.confidence >= 0.20
-            and not _contains_multiple_domains(message)):
+    # CRITICAL: A statement with NO medication keywords or with task/attendance words is NEVER a medication!
+    _med_kw_pattern = (
+        r"tablets?|pills?|capsules?|syrups?|drops?|injections?|inhalers?|"
+        r"medicines?|medications?|meds?|"
+        r"calcium|paracetamol|aspirin|metformin|insulin|vitamins?|multivitamins?|"
+        r"iron|antibiotics?|thyroid|blood\s+pressure|bp|sugar|atorvastatin|omeprazole|amoxicillin|cough\s+syrup|pan\s*40|dolo|"
+        r"\d+\s*(?:mg|ml|mcg|iu)"
+    )
+    _has_med_words = bool(re.search(rf"\b({_med_kw_pattern})\b", message, re.IGNORECASE))
+    _has_task_words = bool(re.search(r"\b(attendance|homework|assignment|project|report|exam|class|lecture|meeting|office|lesson|submission)\b", message, re.IGNORECASE))
+
+    if (stage1.intent == "CREATE_ROUTINE" or (stage1.intent == "CREATE_MEDICATION" and _has_med_words and not _has_task_words)) \
+            and stage1.confidence >= 0.20 \
+            and not _contains_multiple_domains(message):
         gemma_entities = embedding_classifier.extract_entities(message, stage1.intent, stage1.domain)
         if gemma_entities:
             target_mod = gemma_entities.get("_module") or ("timeline" if stage1.domain == "TIMELINE" else stage1.domain.lower())
@@ -1583,7 +1817,7 @@ async def understand(
             f"[{ts}] [SEMANTIC] FAST-PATH read query → module="
             f"{_read_hit['module']} for: {message[:60]!r}"
         )
-        return _read_query_plan(_read_hit["module"])
+        return _read_query_plan(_read_hit["module"], _read_hit.get("entities"))
 
     # When a message clearly spans domains, split its clauses and run the
     # existing domain-specific fast extractors independently. A single
@@ -1606,6 +1840,11 @@ async def understand(
             }
             for hit in _multi_write_hit
         ]
+
+    # ── FAST PATH: skip heavy Ollama call for conversational messages ──────
+    if _is_conversational(message):
+        logger.info(f"[{ts}] [SEMANTIC] FAST-PATH: conversational → skipping LangExtract for: {message[:60]!r}")
+        return _chat_plan()
 
     # ── INSTANT PATH: common WRITE commands (expense / reminder) ───────────
     # These are unambiguous, so they are executed immediately instead of paying
@@ -1639,11 +1878,6 @@ async def understand(
             "action": _write_hit["action"],
             "entities": _write_hit["entities"],
         }]
-
-    # ── FAST PATH: skip heavy Ollama call for conversational messages ──────
-    if _is_conversational(message):
-        logger.info(f"[{ts}] [SEMANTIC] FAST-PATH: conversational → skipping LangExtract for: {message[:60]!r}")
-        return _chat_plan()
 
     # ── SLOW PATH: full semantic pipeline ─────────────────────────────────
     logger.info(f"[{ts}] [SEMANTIC] Running LangExtract for: {message[:60]!r}")
@@ -1789,7 +2023,7 @@ def detect_multi_domain_write_commands(message: str) -> list[dict] | None:
     # Keep each independently actionable statement isolated so deadline and
     # medication details never bleed across domains.
     clauses = re.split(
-        r"\s+(?:(?:and\s+also|and\s+then|also|then|and)\s+)(?=(?:i\s+|my\s+|the\s+|take\b|add\b|create\b|remind\b|log\b|record\b))",
+        r"\s+(?:(?:and\s+also|and\s+then|also|then|and)\s+)(?=(?:i\s+|my\s+|the\s+|take\b|add\b|create\b|remind\b|log\b|record\b|paid\b|spent\b|pay\b|spend\b|bought\b|₹|rs\.?|inr|\d+))",
         message.strip(), flags=re.IGNORECASE,
     )
     if len(clauses) < 2:
@@ -1797,13 +2031,16 @@ def detect_multi_domain_write_commands(message: str) -> list[dict] | None:
 
     actions = []
     for clause in clauses:
-        hit = detect_write_command(clause)
+        c_clean = clause.strip(" ,.;")
+        hit = detect_write_command(c_clean)
         if hit and isinstance(hit, dict):
             actions.append(hit)
+        elif hit and isinstance(hit, list):
+            actions.extend(hit)
 
     # Do not partially execute a mixed sentence. The deterministic splitter is
     # accepted only when it confidently handles every clause and spans domains.
-    if len(actions) != len(clauses) or len({hit["module"] for hit in actions}) < 2:
+    if len(actions) < len(clauses) or len({hit["module"] for hit in actions}) < 2:
         return None
     return actions
 

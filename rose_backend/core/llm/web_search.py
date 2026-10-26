@@ -257,6 +257,17 @@ def _should_web_search(text: str) -> bool:
     if any(t in lowered for t in task_creation_triggers):
         return False
 
+    # Skip voice / audio connectivity check-ins (common in live phone calls)
+    audio_checkins = (
+        "are you hearing", "are you listening", "can you hear me", "can you hear",
+        "do you hear me", "hear what i am saying", "hear what i'm saying",
+        "here what i am saying", "here what i'm saying", "are you there",
+        "you there", "can you speak", "are you online", "testing testing",
+        "mic check", "testing 1 2 3", "can you understand me",
+    )
+    if any(c in lowered for c in audio_checkins):
+        return False
+
     # "What's the date/time?" is answered from the live clock in the prompt —
     # a web search would only waste seconds.
     from core.context.live_context import is_datetime_question
@@ -335,15 +346,23 @@ def _should_web_search(text: str) -> bool:
     return False
 
 
+_searxng_dead_until = 0.0
+
 def _search_searxng(query: str, max_results: int = 5, categories: str = "") -> dict:
     """
     Primary Search: SearXNG JSON API.
     Returns {"structured": [dict...], "text": "..."} or {} if failed.
     """
+    global _searxng_dead_until
     import os
+    import time
     import json
     import urllib.request
     import urllib.parse
+
+    if time.monotonic() < _searxng_dead_until:
+        return {}
+
     searxng_url = os.environ.get("ROSE_SEARXNG_URL", "").strip()
     if not searxng_url:
         return {}
@@ -361,7 +380,8 @@ def _search_searxng(query: str, max_results: int = 5, categories: str = "") -> d
         logger.info(f"[SEARXNG] GET {url}")
         
         req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.8"})
-        with urllib.request.urlopen(req, timeout=10, context=_safe_ctx()) as r:
+        # 1.5s timeout: if SearXNG is down, fail fast so DuckDuckGo / Wikipedia take over immediately
+        with urllib.request.urlopen(req, timeout=1.5, context=_safe_ctx()) as r:
             data = json.loads(r.read().decode("utf-8", "ignore"))
             
         results_count = len(data.get("results", []))
@@ -389,6 +409,8 @@ def _search_searxng(query: str, max_results: int = 5, categories: str = "") -> d
         }
     except Exception as e:
         logger.warning(f"SearXNG search failed: {e}")
+        # Put SearXNG on 60-second cooldown so subsequent queries do not pay the connection penalty
+        _searxng_dead_until = time.monotonic() + 60.0
         return {}
 
 async def search_web(text: str, max_results: int = 5, intent_data: dict | None = None) -> str | tuple[str, list]:

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,8 +9,10 @@ import 'package:android_intent_plus/android_intent.dart';
 import 'package:open_file/open_file.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
+import 'package:share_plus/share_plus.dart';
 
 import '../../../core/constants/app_constants.dart';
+import '../../../core/services/event_bus_service.dart';
 import '../../../shared/widgets/glass_widgets.dart';
 import '../../../shared/widgets/module_scaffold.dart';
 import '../../../core/theme/app_theme.dart';
@@ -27,14 +30,30 @@ class EmailAssistantScreen extends ConsumerStatefulWidget {
 
 class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
   bool _isSyncing = false;
-  String _activeTab = 'pending'; // 'pending', 'all', 'history'
+  String _activeTab = 'all'; // Default to 'all' so all synced emails are visible immediately
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
   String _sortBy = 'newest'; // 'newest', 'oldest', 'sender_asc', 'sender_desc', 'priority'
   String _selectedSender = 'all';
+  final Set<String> _executingLogIds = {};
+  StreamSubscription? _eventSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _eventSub = ProactiveEventBus.instance.stream.listen((event) {
+      if (event['type'] == 'email_assistant_update') {
+        if (mounted) {
+          ref.invalidate(emailStatusProvider);
+          ref.invalidate(emailLogsProvider);
+        }
+      }
+    });
+  }
 
   @override
   void dispose() {
+    _eventSub?.cancel();
     _searchController.dispose();
     super.dispose();
   }
@@ -70,21 +89,46 @@ class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
     ref.invalidate(emailStatusProvider);
   }
 
-  Future<void> _handleToggleApproval(bool val) async {
-    await EmailAssistantNotifier.updateSettings(requiresApproval: val);
-    ref.invalidate(emailStatusProvider);
-  }
-
   Future<void> _handleApprove(String logId) async {
-    final success = await EmailAssistantNotifier.approveAction(logId);
+    if (_executingLogIds.contains(logId)) return;
+    setState(() => _executingLogIds.add(logId));
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Row(
+          children: [
+            SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+            ),
+            SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                'AI is solving the assignment & creating the deliverable PDF...',
+                style: TextStyle(color: Colors.white, fontSize: 13),
+              ),
+            ),
+          ],
+        ),
+        backgroundColor: Color(0xFF0984E3),
+        duration: Duration(seconds: 45),
+      ),
+    );
+
+    final res = await EmailAssistantNotifier.approveAction(logId);
     if (mounted) {
+      setState(() => _executingLogIds.remove(logId));
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
       ref.invalidate(emailLogsProvider);
+      final msg = res != null
+          ? (res['message'] ?? 'Action approved and executed!')
+          : 'Failed to approve action.';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(success
-              ? 'Action approved and executed into your Tasks/Calendar!'
-              : 'Failed to approve action.'),
-          backgroundColor: success ? AppColors.success : AppColors.error,
+          content: Text(msg),
+          backgroundColor: res != null ? AppColors.success : AppColors.error,
+          duration: const Duration(seconds: 4),
         ),
       );
     }
@@ -335,24 +379,25 @@ class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
     }
   }
 
-  Future<void> _handleViewPdf(EmailActionLogItem log) async {
-    String? pdfUrl = log.pdfUrl;
-    if (pdfUrl == null || pdfUrl.isEmpty) {
+  Future<void> _handleViewDeliverable(EmailActionLogItem log) async {
+    String? delivUrl = log.deliverableUrl;
+    if (delivUrl == null || delivUrl.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Generating PDF deliverable...'),
-          duration: Duration(seconds: 2),
+        SnackBar(
+          content: Text('Generating ${log.deliverableType.toUpperCase()} deliverable...'),
+          duration: const Duration(seconds: 2),
         ),
       );
-      pdfUrl = await EmailAssistantNotifier.generatePdf(log.id);
+      final res = await EmailAssistantNotifier.generateDeliverable(log.id);
+      delivUrl = (res?['deliverable_url'] ?? res?['pdf_url']) as String?;
       ref.invalidate(emailLogsProvider);
     }
 
-    if (pdfUrl == null || pdfUrl.isEmpty) {
+    if (delivUrl == null || delivUrl.isEmpty) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Failed to generate PDF deliverable.'),
+            content: Text('Failed to generate deliverable.'),
             backgroundColor: AppColors.error,
           ),
         );
@@ -361,9 +406,9 @@ class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
     }
 
     try {
-      final fullUrl = ApiConstants.baseUrl.replaceAll(RegExp(r'/$'), '') + pdfUrl;
+      final fullUrl = ApiConstants.baseUrl.replaceAll(RegExp(r'/$'), '') + delivUrl;
       final tempDir = await getTemporaryDirectory();
-      final fileName = pdfUrl.split('/').last;
+      final fileName = delivUrl.split('/').last;
       final localFile = File('${tempDir.path}/$fileName');
 
       final response = await http.get(Uri.parse(fullUrl));
@@ -377,13 +422,409 @@ class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Failed to open PDF: $e'),
+            content: Text('Failed to open deliverable: $e'),
             backgroundColor: AppColors.error,
           ),
         );
       }
     }
   }
+
+
+  void _showEmailComposerBottomSheet(EmailActionLogItem log) {
+    final status = ref.read(emailStatusProvider).value;
+    final fromEmail = status?.connectedEmail ?? 'roja.seb.2004@gmail.com';
+    final cleanTo = _extractEmailAddress(log.sender);
+    final replySubject = log.subject.toLowerCase().startsWith('re:')
+        ? log.subject
+        : (log.subject.isEmpty || log.subject == '(No Subject)'
+            ? 'Re: Your Request'
+            : 'Re: ${log.subject}');
+    final initialBody = log.draftReply ??
+        'Dear ${log.sender},\n\nPlease find attached the requested deliverable.\n\nBest regards,\nRoja Sebastian';
+
+    final toController = TextEditingController(text: cleanTo);
+    final subjectController = TextEditingController(text: replySubject);
+    final bodyController = TextEditingController(text: initialBody);
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => DraggableScrollableSheet(
+        initialChildSize: 0.85,
+        minChildSize: 0.5,
+        maxChildSize: 0.95,
+        builder: (_, scrollController) => Container(
+          decoration: const BoxDecoration(
+            color: Color(0xFF181920),
+            borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+          ),
+          padding: EdgeInsets.only(
+            left: 20,
+            right: 20,
+            top: 16,
+            bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+          ),
+          child: ListView(
+            controller: scrollController,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white24,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF00CEC9).withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Icon(Icons.mark_email_unread_rounded,
+                        color: Color(0xFF00CEC9), size: 20),
+                  ),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Pre-filled Email Composer',
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold),
+                        ),
+                        Text(
+                          'Review prefilled addresses and reply with deliverable',
+                          style: TextStyle(color: Colors.white54, fontSize: 12),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded, color: Colors.white54),
+                    onPressed: () => Navigator.pop(ctx),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+
+              // FROM Field (Prefilled with user's connected account)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.04),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.white12),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.account_circle_rounded,
+                        color: Color(0xFF00CEC9), size: 18),
+                    const SizedBox(width: 10),
+                    const Text('From:',
+                        style: TextStyle(
+                            color: Colors.white54,
+                            fontSize: 13,
+                            fontWeight: FontWeight.bold)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        fromEmail,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Container(
+                      padding:
+                          const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: AppColors.success.withValues(alpha: 0.2),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: const Text('Connected',
+                          style: TextStyle(
+                              color: AppColors.success,
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold)),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+
+              // TO Field (Prefilled with clean sender email)
+              TextField(
+                controller: toController,
+                style: const TextStyle(color: Colors.white, fontSize: 14),
+                decoration: InputDecoration(
+                  labelText: 'To',
+                  labelStyle:
+                      const TextStyle(color: Colors.white60, fontSize: 13),
+                  prefixIcon: const Icon(Icons.alternate_email_rounded,
+                      color: Colors.white54, size: 18),
+                  filled: true,
+                  fillColor: Colors.white.withValues(alpha: 0.04),
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide.none),
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                ),
+              ),
+              const SizedBox(height: 10),
+
+              // SUBJECT Field (Prefilled)
+              TextField(
+                controller: subjectController,
+                style: const TextStyle(color: Colors.white, fontSize: 14),
+                decoration: InputDecoration(
+                  labelText: 'Subject',
+                  labelStyle:
+                      const TextStyle(color: Colors.white60, fontSize: 13),
+                  prefixIcon: const Icon(Icons.subject_rounded,
+                      color: Colors.white54, size: 18),
+                  filled: true,
+                  fillColor: Colors.white.withValues(alpha: 0.04),
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide.none),
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                ),
+              ),
+              const SizedBox(height: 14),
+
+              // ATTACHMENT CARD
+              if (log.hasDeliverable) ...[
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF00CEC9).withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                        color: const Color(0xFF00CEC9).withValues(alpha: 0.3)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        log.deliverableType == 'pptx'
+                            ? Icons.slideshow_rounded
+                            : (log.deliverableType == 'docx'
+                                ? Icons.description_rounded
+                                : Icons.picture_as_pdf_rounded),
+                        color: log.deliverableType == 'pptx'
+                            ? const Color(0xFFFF7675)
+                            : (log.deliverableType == 'docx'
+                                ? const Color(0xFF74B9FF)
+                                : const Color(0xFF00CEC9)),
+                        size: 24,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${log.deliverableTitle ?? "Assignment"}.${log.deliverableType}',
+                              style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.bold),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const Text(
+                              'Generated Assignment Deliverable • Ready to attach',
+                              style: TextStyle(
+                                  color: Colors.white54, fontSize: 11),
+                            ),
+                          ],
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: () => _handleViewDeliverable(log),
+                        icon: const Icon(Icons.visibility_rounded,
+                            size: 14, color: Color(0xFF00CEC9)),
+                        label: const Text('View',
+                            style: TextStyle(
+                                color: Color(0xFF00CEC9), fontSize: 12)),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ] else ...[
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.03),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: Colors.white10),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(Icons.info_outline_rounded,
+                          color: Colors.white38, size: 16),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'No deliverable attached. (Press "Approve & Execute" on this email to generate the assignment).',
+                          style:
+                              TextStyle(color: Colors.white54, fontSize: 11),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
+
+              // MESSAGE BODY FIELD
+              const Text('Message Body:',
+                  style: TextStyle(
+                      color: Colors.white70,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold)),
+              const SizedBox(height: 6),
+              TextField(
+                controller: bodyController,
+                maxLines: 6,
+                style: const TextStyle(
+                    color: Colors.white, fontSize: 13, height: 1.4),
+                decoration: InputDecoration(
+                  filled: true,
+                  fillColor: Colors.white.withValues(alpha: 0.05),
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide.none),
+                  contentPadding: const EdgeInsets.all(14),
+                ),
+              ),
+              const SizedBox(height: 18),
+
+              // SEND BUTTONS
+              Row(
+                children: [
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF00CEC9),
+                        foregroundColor: Colors.black,
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12)),
+                      ),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        _launchGmailWithPrefill(
+                          to: toController.text.trim(),
+                          subject: subjectController.text.trim(),
+                          body: bodyController.text.trim(),
+                          deliverableUrl:
+                              log.hasDeliverable ? log.deliverableUrl : null,
+                        );
+                      },
+                      icon: Icon(
+                          log.hasDeliverable
+                              ? Icons.attach_file_rounded
+                              : Icons.send_rounded,
+                          size: 18),
+                      label: Text(
+                        log.hasDeliverable
+                            ? 'Send in Gmail (+ Attach)'
+                            : 'Send in Gmail',
+                        style: const TextStyle(
+                            fontWeight: FontWeight.bold, fontSize: 13),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton(
+                    style: IconButton.styleFrom(
+                      backgroundColor: Colors.white.withValues(alpha: 0.08),
+                      padding: const EdgeInsets.all(12),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12)),
+                    ),
+                    icon:
+                        const Icon(Icons.copy_rounded, color: Colors.white70),
+                    tooltip: 'Copy message text',
+                    onPressed: () {
+                      Clipboard.setData(
+                          ClipboardData(text: bodyController.text));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                            content:
+                                Text('Email message copied to clipboard!'),
+                            duration: Duration(seconds: 2)),
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _launchGmailWithPrefill({
+    required String to,
+    required String subject,
+    required String body,
+    String? deliverableUrl,
+  }) async {
+    final cleanEmail = _extractEmailAddress(to);
+    Clipboard.setData(ClipboardData(text: body));
+
+    // If an assignment deliverable is attached, download and attach it
+    if (deliverableUrl != null && deliverableUrl.isNotEmpty) {
+      try {
+        final fullUrl =
+            ApiConstants.baseUrl.replaceAll(RegExp(r'/$'), '') + deliverableUrl;
+        final tempDir = await getTemporaryDirectory();
+        final fileName = deliverableUrl.split('/').last;
+        final localFile = File('${tempDir.path}/$fileName');
+
+        if (!await localFile.exists()) {
+          final response = await http.get(Uri.parse(fullUrl));
+          if (response.statusCode == 200) {
+            await localFile.writeAsBytes(response.bodyBytes);
+          }
+        }
+
+        if (await localFile.exists()) {
+          await Share.shareXFiles(
+            [XFile(localFile.path)],
+            text: body,
+            subject: subject,
+          );
+          return;
+        }
+      } catch (e) {
+        debugPrint('[EMAIL_ASSISTANT] Share error: $e');
+      }
+    }
+
+    // Direct prefilled Gmail Compose
+    await _openGmailPrefilled(to: cleanEmail, subject: subject, body: body);
+  }
+
 
   void _showConfigureCredentialsDialog(EmailAssistantStatus status) {
     final emailController =
@@ -721,52 +1162,68 @@ class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
                 ),
                 const SizedBox(height: 12),
 
-                // Deliverable Action Buttons: Send via Gmail & Download/View PDF
-                Row(
-                  children: [
-                    // Send via Gmail Button
-                    Expanded(
-                      child: ElevatedButton.icon(
-                        onPressed: () {
-                          _openGmailPrefilled(
-                            to: log.sender,
-                            subject: log.subject,
-                            body: log.draftReply!,
-                          );
-                        },
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF00CEC9),
-                          foregroundColor: Colors.black,
-                          padding: const EdgeInsets.symmetric(vertical: 12),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
+                // Action Buttons for executed emails: Reply & View Deliverable
+                if (!log.isPendingApproval) ...[
+                  Row(
+                    children: [
+                      // Open Pre-filled Email Composer
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          onPressed: () => _showEmailComposerBottomSheet(log),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF00CEC9),
+                            foregroundColor: Colors.black,
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          icon: Icon(
+                              log.hasDeliverable
+                                  ? Icons.attach_file_rounded
+                                  : Icons.send_rounded,
+                              size: 16),
+                          label: Text(log.hasDeliverable
+                              ? 'Reply + Attach'
+                              : 'Reply in Gmail'),
+                        ),
+                      ),
+                      if (log.hasDeliverable) ...[
+                        const SizedBox(width: 10),
+                        // View Deliverable Button (Available only once executed)
+                        Expanded(
+                          child: ElevatedButton.icon(
+                            onPressed: () => _handleViewDeliverable(log),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: log.deliverableType == 'pptx'
+                                  ? const Color(0xFFE17055)
+                                  : (log.deliverableType == 'docx'
+                                      ? const Color(0xFF0984E3)
+                                      : const Color(0xFF6C5CE7)),
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            icon: Icon(
+                              log.deliverableType == 'pptx'
+                                  ? Icons.slideshow_rounded
+                                  : (log.deliverableType == 'docx'
+                                      ? Icons.description_rounded
+                                      : Icons.picture_as_pdf_rounded),
+                              size: 16,
+                            ),
+                            label: Text(
+                              'View ${log.deliverableType.toUpperCase()}',
+                            ),
                           ),
                         ),
-                        icon: const Icon(Icons.send_rounded, size: 16),
-                        label: const Text('Reply via Gmail'),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-
-                    // Download / View PDF Button
-                    Expanded(
-                      child: ElevatedButton.icon(
-                        onPressed: () => _handleViewPdf(log),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF6C5CE7),
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(vertical: 12),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                        icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
-                        label: Text(log.hasPdf ? 'View PDF' : 'Create PDF'),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                ],
               ],
 
               // Pending Approval Actions (Approve & Execute or Dismiss)
@@ -915,20 +1372,6 @@ class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
       icon: Icons.mark_email_unread_rounded,
       accentColor: const Color(0xFF00CEC9),
       actions: [
-        IconButton(
-          icon: _isSyncing
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: Colors.white,
-                  ),
-                )
-              : const Icon(Icons.sync_rounded, color: Colors.white),
-          tooltip: 'Sync Inbox Now',
-          onPressed: _isSyncing ? null : _handleSyncNow,
-        ),
         PopupMenuButton<String>(
           icon: const Icon(Icons.more_vert, color: Colors.white70),
           color: const Color(0xFF222430),
@@ -1161,25 +1604,6 @@ class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
                   ),
                   value: status.enabled,
                   onChanged: _handleToggleEnabled,
-                ),
-                const Divider(color: Colors.white12),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  activeThumbColor: const Color(0xFF00CEC9),
-                  title: const Text(
-                    'Require Manual Approval',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  subtitle: const Text(
-                    'Hold AI actions for your 1-tap review before executing',
-                    style: TextStyle(color: Colors.white54, fontSize: 12),
-                  ),
-                  value: status.requiresApproval,
-                  onChanged: _handleToggleApproval,
                 ),
               ],
             ),
@@ -1424,16 +1848,16 @@ class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
                 Row(
                   children: [
                     _buildFilterTab(
+                      label: 'All Emails',
+                      tabKey: 'all',
+                      count: logs.length,
+                    ),
+                    const SizedBox(width: 8),
+                    _buildFilterTab(
                       label: 'Needs Approval',
                       tabKey: 'pending',
                       count: pendingCount,
                       countColor: Colors.amber,
-                    ),
-                    const SizedBox(width: 8),
-                    _buildFilterTab(
-                      label: 'All Emails',
-                      tabKey: 'all',
-                      count: logs.length,
                     ),
                     const SizedBox(width: 8),
                     _buildFilterTab(
@@ -1620,19 +2044,16 @@ class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
                                 ],
 
                                 // Deliverable Quick Actions: PDF & Gmail Reply
-                                if (log.draftReply != null &&
+                                // Action row for Executed / Information emails
+                                if (!log.isPendingApproval &&
+                                    log.draftReply != null &&
                                     log.draftReply!.isNotEmpty) ...[
                                   const SizedBox(height: 10),
                                   Row(
                                     children: [
                                       OutlinedButton.icon(
-                                        onPressed: () {
-                                          _openGmailPrefilled(
-                                            to: log.sender,
-                                            subject: log.subject,
-                                            body: log.draftReply!,
-                                          );
-                                        },
+                                        onPressed: () =>
+                                            _showEmailComposerBottomSheet(log),
                                         style: OutlinedButton.styleFrom(
                                           foregroundColor:
                                               const Color(0xFF00CEC9),
@@ -1645,21 +2066,34 @@ class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
                                                 BorderRadius.circular(8),
                                           ),
                                         ),
-                                        icon: const Icon(Icons.send_rounded,
+                                        icon: Icon(
+                                            log.hasDeliverable
+                                                ? Icons.attach_file_rounded
+                                                : Icons.send_rounded,
                                             size: 14),
-                                        label: const Text('Reply in Gmail',
-                                            style: TextStyle(fontSize: 12)),
+                                        label: Text(
+                                            log.hasDeliverable
+                                                ? 'Reply + Attach'
+                                                : 'Reply',
+                                            style: const TextStyle(fontSize: 12)),
                                       ),
                                       const SizedBox(width: 8),
-                                      if (log.hasPdf || log.isWorkDeliverable)
+                                      if (log.hasDeliverable)
                                         OutlinedButton.icon(
                                           onPressed: () =>
-                                              _handleViewPdf(log),
+                                              _handleViewDeliverable(log),
                                           style: OutlinedButton.styleFrom(
-                                            foregroundColor:
-                                                const Color(0xFFA29BFE),
-                                            side: const BorderSide(
-                                                color: Color(0xFFA29BFE)),
+                                            foregroundColor: log.deliverableType == 'pptx'
+                                                ? const Color(0xFFFF7675)
+                                                : (log.deliverableType == 'docx'
+                                                    ? const Color(0xFF74B9FF)
+                                                    : const Color(0xFFA29BFE)),
+                                            side: BorderSide(
+                                                color: log.deliverableType == 'pptx'
+                                                    ? const Color(0xFFFF7675)
+                                                    : (log.deliverableType == 'docx'
+                                                        ? const Color(0xFF74B9FF)
+                                                        : const Color(0xFFA29BFE))),
                                             padding: const EdgeInsets.symmetric(
                                                 horizontal: 10, vertical: 6),
                                             shape: RoundedRectangleBorder(
@@ -1667,11 +2101,15 @@ class _EmailAssistantScreenState extends ConsumerState<EmailAssistantScreen> {
                                                   BorderRadius.circular(8),
                                             ),
                                           ),
-                                          icon: const Icon(
-                                              Icons.picture_as_pdf_rounded,
+                                          icon: Icon(
+                                              log.deliverableType == 'pptx'
+                                                  ? Icons.slideshow_rounded
+                                                  : (log.deliverableType == 'docx'
+                                                      ? Icons.description_rounded
+                                                      : Icons.picture_as_pdf_rounded),
                                               size: 14),
-                                          label: const Text('PDF',
-                                              style: TextStyle(fontSize: 12)),
+                                          label: Text('View ${log.deliverableType.toUpperCase()}',
+                                              style: const TextStyle(fontSize: 12)),
                                         ),
                                     ],
                                   ),

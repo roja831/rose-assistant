@@ -32,7 +32,12 @@ async def get_daily_timeline(
     - Reminders (exact times)
     """
     try:
-        target_date = datetime.strptime(date, "%Y-%m-%d").date()
+        if isinstance(date, datetime):
+            target_date = date.date()
+        elif hasattr(date, "strftime") and not isinstance(date, str):
+            target_date = date
+        else:
+            target_date = datetime.strptime(str(date), "%Y-%m-%d").date()
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.")
 
@@ -61,8 +66,12 @@ async def get_daily_timeline(
             continue
 
         is_today = e.start_time.date() == target_date
-        is_routine = (e.type or "").lower() == "routine" or getattr(e, "recurrence", "") == "daily"
-        is_weekly = getattr(e, "recurrence", "") == "weekly" and e.start_time.weekday() == target_date.weekday()
+        rec = (getattr(e, "recurrence", "") or "").lower()
+        is_routine = (e.type or "").lower() == "routine" or rec == "daily" or "daily" in rec or "everyday" in rec or "every day" in rec
+        wday_full = target_date.strftime("%A").lower()
+        wday_short = target_date.strftime("%a").lower()
+        is_weekday_match = bool(rec and (wday_full in rec or wday_short in rec))
+        is_weekly = (rec == "weekly" and e.start_time.weekday() == target_date.weekday()) or is_weekday_match
 
         if is_today or is_routine or is_weekly:
             dt = e.start_time
@@ -88,7 +97,7 @@ async def get_daily_timeline(
         r_stmt = select(Routine).where(Routine.user_id == user.id, Routine.active != False)
         routines = (await db.execute(r_stmt)).scalars().all()
         for r in routines:
-            hr, mn = 7, 30
+            hr, mn = 6, 0
             if r.start_time:
                 hr, mn = r.start_time.hour, r.start_time.minute
             dt = datetime(target_date.year, target_date.month, target_date.day, hr, mn)
@@ -127,12 +136,30 @@ async def get_daily_timeline(
                 })
             continue
 
+        is_shopping_trip = "shopping" in (t.title or "").lower()
+        is_due_today = False
         if t.deadline and t.deadline.date() == target_date:
-            dt = t.deadline
-            if dt.hour == 0 and dt.minute == 0:
-                dt = datetime(target_date.year, target_date.month, target_date.day, 0, 0)
+            is_due_today = True
+        elif getattr(t, "is_recurring", False):
+            t_rec = (getattr(t, "recurrence_rule", "") or "").lower()
+            if not t_rec or "daily" in t_rec or "everyday" in t_rec or "every day" in t_rec:
+                is_due_today = True
+            elif wday_full in t_rec or wday_short in t_rec:
+                is_due_today = True
 
-            is_shopping_trip = "shopping" in (t.title or "").lower()
+        if is_due_today:
+            # Avoid duplicate if already added via TimelineEvent
+            if any(item.get("id") == t.id or item.get("related_task_id") == t.id for item in unified_items):
+                continue
+
+            dt = t.deadline
+            if not dt:
+                dt = datetime(target_date.year, target_date.month, target_date.day, 22, 0)
+            elif dt.date() != target_date:
+                dt = datetime(target_date.year, target_date.month, target_date.day, dt.hour, dt.minute)
+            elif dt.hour == 0 and dt.minute == 0:
+                dt = datetime(target_date.year, target_date.month, target_date.day, 6, 0)
+
             unified_items.append({
                 "id": t.id,
                 "title": t.title,
@@ -168,43 +195,106 @@ async def get_daily_timeline(
             "reminder_minutes": 5,
         })
 
+    # 2b. Habits
+    try:
+        from models.database import Habit
+        h_stmt = select(Habit).where(Habit.user_id == user.id, Habit.is_active == True)
+        habits = (await db.execute(h_stmt)).scalars().all()
+        for h in habits:
+            h_freq = (h.frequency or "daily").lower()
+            h_days = (h.days or "").lower()
+            is_habit_today = False
+            if "daily" in h_freq or "everyday" in h_freq or "every day" in h_freq:
+                is_habit_today = True
+            elif wday_full in h_days or wday_short in h_days or wday_full in h_freq or wday_short in h_freq:
+                is_habit_today = True
+
+            if is_habit_today:
+                if any(item.get("title", "").lower() == h.title.lower() for item in unified_items):
+                    continue
+                h_hr, h_mn = 22, 0
+                if h.time:
+                    try:
+                        t_parts = str(h.time).split(":")
+                        h_hr, h_mn = int(t_parts[0]), int(t_parts[1])
+                    except Exception:
+                        pass
+                h_dt = datetime(target_date.year, target_date.month, target_date.day, h_hr, h_mn)
+                target_str = target_date.isoformat()
+                is_completed = target_str in (h.completed_dates or [])
+                unified_items.append({
+                    "id": h.id,
+                    "title": h.title,
+                    "subtitle": "Habit",
+                    "time": h_dt.isoformat(),
+                    "source": "habit",
+                    "done": is_completed,
+                    "reminders_enabled": getattr(h, "reminders_enabled", True),
+                    "call_reminders": getattr(h, "call_reminders", True),
+                    "reminder_minutes": getattr(h, "reminder_minutes", 5),
+                    "reminder_channel": _channel_of(h),
+                })
+    except Exception:
+        pass
+
     # 3. Medications
     stmt = select(Medication).where(
         Medication.user_id == user.id,
-        Medication.notifications_enabled == True,
+        Medication.is_active == True,
     )
     meds = (await db.execute(stmt)).scalars().all()
+
+    from app.intelligence.medication_schedule import is_medication_due_on, get_all_dose_times
+    from models.database import MedicationLog
+    day_start = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0)
+    day_end = datetime(target_date.year, target_date.month, target_date.day, 23, 59, 59)
+    log_stmt = select(MedicationLog).where(
+        MedicationLog.user_id == user.id,
+        MedicationLog.taken_at >= day_start,
+        MedicationLog.taken_at <= day_end,
+    )
+    med_logs = (await db.execute(log_stmt)).scalars().all()
+    taken_med_ids = {l.medication_id for l in med_logs if l.status == "taken"}
+    taken_med_times = {(l.medication_id, str(l.scheduled_time or "").strip()) for l in med_logs if l.status == "taken"}
+
     for m in meds:
-        if m.start_date and m.start_date.date() > target_date:
-            continue
-        if m.end_date and m.end_date.date() < target_date:
+        if not is_medication_due_on(m, target_date):
             continue
 
-        # Day filter if specific days configured (e.g. "Mon, Wed, Fri")
-        if m.days and m.days.strip():
-            days_lower = m.days.lower()
-            if weekday_name not in days_lower:
-                continue
+        sub_parts = []
+        if getattr(m, "strength", None):
+            sub_parts.append(m.strength)
+        if getattr(m, "dose_quantity", None) and getattr(m, "dose_unit", None):
+            sub_parts.append(f"{m.dose_quantity} {m.dose_unit}")
+        elif m.dosage:
+            sub_parts.append(m.dosage)
+        if getattr(m, "food_instruction", None):
+            sub_parts.append(m.food_instruction)
+        sub_text = " • ".join(sub_parts) if sub_parts else (m.dosage or "Medication")
 
-        try:
-            time_parts = (m.time or "08:00").split(":")
-            hour = int(time_parts[0])
-            minute = int(time_parts[1]) if len(time_parts) > 1 else 0
-            dt = datetime(target_date.year, target_date.month, target_date.day, hour, minute)
-            unified_items.append({
-                "id": m.id,
-                "title": m.name,
-                "subtitle": f"Medication ({m.dosage})",
-                "time": dt.isoformat(),
-                "source": "medication",
-                "reminders_enabled": getattr(m, "notifications_enabled", True),
-                "call_reminders": getattr(m, "call_reminders", True),
-                "reminder_minutes": getattr(m, "reminder_minutes", 5),
-                "reminder_channel": _channel_of(m, enabled_attr="notifications_enabled"),
-                "done": False,
-            })
-        except Exception:
-            pass
+        dose_times = get_all_dose_times(m)
+        for t_str in dose_times:
+            try:
+                time_parts = t_str.split(":")
+                hour = int(time_parts[0])
+                minute = int(time_parts[1]) if len(time_parts) > 1 else 0
+                dt = datetime(target_date.year, target_date.month, target_date.day, hour, minute)
+                is_done = (m.id, t_str) in taken_med_times or (len(dose_times) == 1 and m.id in taken_med_ids)
+                unified_items.append({
+                    "id": f"{m.id}_{t_str.replace(':', '')}",
+                    "medication_id": m.id,
+                    "title": m.name,
+                    "subtitle": f"{sub_text} ({m.frequency})",
+                    "time": dt.isoformat(),
+                    "source": "medication",
+                    "reminders_enabled": getattr(m, "notifications_enabled", True),
+                    "call_reminders": getattr(m, "call_reminders", True),
+                    "reminder_minutes": getattr(m, "reminder_minutes", 5),
+                    "reminder_channel": _channel_of(m, enabled_attr="notifications_enabled"),
+                    "done": is_done,
+                })
+            except Exception:
+                pass
 
     # 5. Bills (unpaid due on target_date, with reminder lead time)
     stmt = select(Bill).where(Bill.user_id == user.id, Bill.is_paid == False)
@@ -213,7 +303,7 @@ async def get_daily_timeline(
         if b.due_date and b.due_date.date() == target_date:
             dt = b.due_date
             if dt.hour == 0 and dt.minute == 0:
-                dt = datetime(target_date.year, target_date.month, target_date.day, 0, 0)
+                dt = datetime(target_date.year, target_date.month, target_date.day, 6, 0)
             unified_items.append({
                 "id": b.id,
                 "title": b.name,
@@ -385,7 +475,14 @@ async def update_timeline_preferences(
                 setattr(item, "reminders_enabled", True)
             if hasattr(item, "call_reminders"):
                 item.call_reminders = False
-        elif channel in ("call", "both"):
+        elif channel == "call":
+            if source == "medication":
+                item.notifications_enabled = False
+            else:
+                setattr(item, "reminders_enabled", False)
+            if hasattr(item, "call_reminders"):
+                item.call_reminders = True
+        elif channel == "both":
             if source == "medication":
                 item.notifications_enabled = True
             else:
@@ -645,10 +742,14 @@ async def _delete_underlying_timeline_record(
 
     target_models = [model_map[source]] if (source and source in model_map) else list(model_map.values())
 
+    lookup_id = item_id
+    if source == "medication" and "_" in item_id and len(item_id) > 36:
+        lookup_id = item_id.split("_")[0]
+
     deleted_record = None
     found_source = source or "item"
     for m in target_models:
-        stmt = select(m).where(m.id == item_id, m.user_id == user_id)
+        stmt = select(m).where(m.id == lookup_id, m.user_id == user_id)
         record = (await db.execute(stmt)).scalars().first()
         if record:
             deleted_record = record
@@ -674,6 +775,7 @@ async def _delete_underlying_timeline_record(
     # Cancel scheduled reminders for this item
     try:
         from core.scheduler.task_scheduler import scheduler
+        scheduler.cancel_entity_jobs("medication" if found_source == "medication" else found_source, lookup_id)
         for prefix in [found_source, f"{found_source}_event"]:
             for lead in [10080, 4320, 1440, 60, 30, 5, 0]:
                 job_id = f"{prefix}_{item_id}_{lead}"
@@ -709,8 +811,16 @@ async def mark_timeline_item_complete(
     if source not in model_map:
         raise HTTPException(status_code=400, detail="Unknown source")
 
+    lookup_id = item_id
+    sched_t_override = None
+    if source == "medication" and "_" in item_id and len(item_id) > 36:
+        lookup_id = item_id.split("_")[0]
+        suffix = item_id.split("_")[1]
+        if len(suffix) == 4:
+            sched_t_override = f"{suffix[:2]}:{suffix[2:]}"
+
     model = model_map[source]
-    stmt = select(model).where(model.id == item_id, model.user_id == user.id)
+    stmt = select(model).where(model.id == lookup_id, model.user_id == user.id)
     item = (await db.execute(stmt)).scalars().first()
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
@@ -726,6 +836,34 @@ async def mark_timeline_item_complete(
     elif source == "shopping":
         item.status = "purchased"
         item.purchased_at = now
+    elif source == "medication":
+        from models.database import MedicationLog
+        import uuid
+        # Check stock deduction
+        if getattr(item, "stock_quantity", None) is not None and item.stock_quantity > 0:
+            qty_deduct = 1.0
+            if getattr(item, "dose_quantity", None):
+                try:
+                    qty_deduct = float(item.dose_quantity)
+                except ValueError:
+                    qty_deduct = 1.0
+            item.stock_quantity = max(0.0, item.stock_quantity - qty_deduct)
+
+        log_entry = MedicationLog(
+            id=str(uuid.uuid4()),
+            user_id=user.id,
+            medication_id=item.id,
+            status="taken",
+            scheduled_time=sched_t_override or item.time,
+            source="timeline",
+            taken_at=now,
+            notes=f"Took {item.name} ({item.dosage}) at {now.strftime('%H:%M on %d %b %Y')}",
+        )
+        db.add(log_entry)
+        await db.commit()
+        await broadcast_domain_change(user.id, "medication", "dose_logged", item.id, item.name)
+        await broadcast_domain_change(user.id, "timeline", "completed", item.id, item.name)
+        return {"status": "success", "message": f"Medication '{item.name}' logged as taken"}
     elif hasattr(item, "status"):
         item.status = "completed"
 

@@ -35,17 +35,17 @@ void main() async {
     final savedUrl = prefs.getString('api_base_url');
     if (savedUrl != null && savedUrl.trim().isNotEmpty) {
       final normalizedSavedUrl = savedUrl.trim().replaceAll(RegExp(r'/$'), '');
-      // Older Android builds saved the PC's LAN address (.6/.3). The backend
-      // launcher establishes `adb reverse tcp:8000 tcp:8000`, so use the
-      // device loopback tunnel and avoid retaining a stale LAN address.
       if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android &&
           (normalizedSavedUrl == 'http://192.168.0.6:8000' ||
               normalizedSavedUrl == 'http://192.168.0.3:8000')) {
-        ApiConstants.customBaseUrl = 'http://127.0.0.1:8000';
+        ApiConstants.customBaseUrl = 'http://172.16.43.247:8000';
         await prefs.setString('api_base_url', ApiConstants.customBaseUrl!);
       } else {
         ApiConstants.customBaseUrl = normalizedSavedUrl;
       }
+    } else {
+      ApiConstants.customBaseUrl = ApiConstants.resolveBaseUrl();
+      await prefs.setString('api_base_url', ApiConstants.customBaseUrl!);
     }
   } catch (e) {
     debugPrint('Could not load saved api_base_url: $e');

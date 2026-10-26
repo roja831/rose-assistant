@@ -66,17 +66,14 @@ class ProactiveMessagingService {
     try {
       String urlStr;
 
-      if (phoneNumber.startsWith('0')) {
-        phoneNumber = '91$phoneNumber';
-      } else if (!phoneNumber.startsWith('+')) {
-        phoneNumber = '+$phoneNumber';
-      }
+      final formattedPhone = formatPhoneNumber(phoneNumber);
+      final waPhone = formattedPhone.replaceAll(RegExp(r'\D'), '');
 
       if (message != null && message.isNotEmpty) {
         final encodedMessage = Uri.encodeComponent(message);
-        urlStr = 'whatsapp://send?phone=$phoneNumber&text=$encodedMessage';
+        urlStr = 'whatsapp://send?phone=$waPhone&text=$encodedMessage';
       } else {
-        urlStr = 'whatsapp://send?phone=$phoneNumber';
+        urlStr = 'whatsapp://send?phone=$waPhone';
       }
 
       final uri = Uri.parse(urlStr);
@@ -144,20 +141,38 @@ class ProactiveMessagingService {
       return false;
     }
 
-    // Arm the accessibility service to tap the call button once WhatsApp opens.
+    // 1. Try launching direct WhatsApp VoIP call via Contacts Provider
     try {
       const channel = MethodChannel('rose/audio');
-      await channel.invokeMethod('armAccessibilityForCall', {'video': video});
+      final directSuccess = await channel.invokeMethod<bool>('makeWhatsAppCall', {
+        'phone': phoneNumber,
+        'video': video,
+      }) ?? false;
+      if (directSuccess) {
+        debugPrint('[ProactiveMessaging] Launched direct WhatsApp VoIP call via Contacts Provider');
+        return true;
+      }
     } catch (e) {
-      debugPrint('[ProactiveMessaging] Could not arm a11y for WhatsApp call: $e');
+      debugPrint('[ProactiveMessaging] Direct WhatsApp call invocation: $e');
     }
 
+    // 2. Fallback: Launch WhatsApp chat screen with accessibility service armed to tap call button
     try {
-      String number = phoneNumber;
-      if (number.startsWith('0')) {
-        number = '91$number';
-      } else if (!number.startsWith('+')) {
-        number = '+$number';
+      String cleanDigits = phoneNumber.replaceAll(RegExp(r'\D'), '');
+      if (cleanDigits.startsWith('0') && cleanDigits.length == 11) {
+        cleanDigits = cleanDigits.substring(1);
+      }
+      if (!cleanDigits.startsWith('91') && cleanDigits.length == 10) {
+        cleanDigits = '91$cleanDigits';
+      }
+      final number = '+$cleanDigits';
+
+      // Arm accessibility service right before launching chat so it automatically taps the call icon
+      try {
+        const channel = MethodChannel('rose/audio');
+        await channel.invokeMethod<bool>('armAccessibilityForCall', {'video': video});
+      } catch (e) {
+        debugPrint('[ProactiveMessaging] armAccessibilityForCall failed: $e');
       }
 
       // Open the chat screen (NO text parameter — this is a call, not a message).
@@ -205,16 +220,12 @@ class ProactiveMessagingService {
     try {
       String urlStr;
 
-      if (phoneNumber.startsWith('0')) {
-        phoneNumber = '91$phoneNumber';
-      } else if (!phoneNumber.startsWith('+')) {
-        phoneNumber = '+$phoneNumber';
-      }
+      final formattedPhone = formatPhoneNumber(phoneNumber);
 
       if (message != null && message.isNotEmpty) {
-        urlStr = 'sms:$phoneNumber?body=${Uri.encodeComponent(message)}';
+        urlStr = 'sms:$formattedPhone?body=${Uri.encodeComponent(message)}';
       } else {
-        urlStr = 'sms:$phoneNumber';
+        urlStr = 'sms:$formattedPhone';
       }
 
       final uri = Uri.parse(urlStr);
@@ -232,7 +243,8 @@ class ProactiveMessagingService {
   }
 
   Future<bool> makePhoneCall(String phoneNumber, {String? ttsMessage}) async {
-    // Fully automatic call via native ACTION_CALL (no confirm dialog).
+    // Normal call: India country code (+91) must be added in front of 10-digit numbers
+    phoneNumber = formatPhoneNumber(phoneNumber);
     if (!isValidPhone(phoneNumber)) {
       debugPrint('[ProactiveMessaging] Refusing call: invalid phone "$phoneNumber"');
       return false;
@@ -340,16 +352,13 @@ class ProactiveMessagingService {
     try {
       String urlStr;
 
-      if (phoneNumber.startsWith('0')) {
-        phoneNumber = '91$phoneNumber';
-      } else if (!phoneNumber.startsWith('+')) {
-        phoneNumber = '+$phoneNumber';
-      }
+      final formattedPhone = formatPhoneNumber(phoneNumber);
+      final tgPhone = formattedPhone.replaceAll(RegExp(r'\D'), '');
 
       if (message != null) {
-        urlStr = 'tg://resolve?phone=$phoneNumber&text=${Uri.encodeComponent(message)}';
+        urlStr = 'tg://resolve?phone=$tgPhone&text=${Uri.encodeComponent(message)}';
       } else {
-        urlStr = 'tg://resolve?phone=$phoneNumber';
+        urlStr = 'tg://resolve?phone=$tgPhone';
       }
 
       final uri = Uri.parse(urlStr);
@@ -377,14 +386,17 @@ class ProactiveMessagingService {
   }
 
   String formatPhoneNumber(String phone) {
-    String cleaned = phone.replaceAll(RegExp(r'[^\d+]'), '');
-    if (cleaned.startsWith('0')) {
-      cleaned = '91$cleaned';
+    final digits = phone.replaceAll(RegExp(r'\D'), '');
+    if (digits.length == 10) {
+      return '+91$digits';
+    } else if (digits.length == 11 && digits.startsWith('0')) {
+      return '+91${digits.substring(1)}';
+    } else if (digits.length == 12 && digits.startsWith('91')) {
+      return '+$digits';
+    } else if (phone.startsWith('+')) {
+      return '+$digits';
     }
-    if (!cleaned.startsWith('+')) {
-      cleaned = '+$cleaned';
-    }
-    return cleaned;
+    return digits.length >= 10 ? '+91$digits' : (digits.isNotEmpty ? '+$digits' : phone);
   }
 
   /// Open the device's native email app with a pre-filled draft.

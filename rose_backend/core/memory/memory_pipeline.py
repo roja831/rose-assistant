@@ -69,7 +69,8 @@ async def process_memory(
             logger.warning(f"[MEMORY_PIPE] fact step failed (non-fatal): {e}")
 
     # 2. Tasks — CREATE/UPDATE/ASK through the existing task service.
-    if task_manager.looks_like_task_message(text):
+    # Never run task extraction per voice turn (avoid competing with live voice stream).
+    if source != "voice_call" and task_manager.looks_like_task_message(text):
         try:
             report["task"] = await task_manager.process(text, user_id, db)
         except Exception as e:  # noqa: BLE001

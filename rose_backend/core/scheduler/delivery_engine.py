@@ -1,55 +1,23 @@
-from datetime import datetime
+from typing import Optional
 from loguru import logger
 from models.database import User
 
 class ReminderDeliveryEngine:
     @staticmethod
-    def route_reminder(payload: dict, user: User) -> dict:
+    def route_reminder(payload: dict, user: Optional[User]) -> dict:
         """
-        Determines the final delivery channel for a reminder based on
-        user preferences and quiet hours.
+        Determines the final delivery channel for a reminder based on user preferences.
+        Quiet hours are disabled — calls are always delivered regardless of time of day.
         """
-        # Use local time for quiet hours check
-        now_local = datetime.now()
-        current_time_str = now_local.strftime("%H:%M")
-        
         # Respect explicit channel from item payload (notification / call / both), fallback to user preference
         explicit_channel = payload.get("channel")
-        channel = explicit_channel if explicit_channel else (user.default_reminder_channel or "both")
-        
-        # Check quiet hours
-        in_quiet_hours = False
-        start = user.quiet_hours_start or "22:00"
-        end = user.quiet_hours_end or "07:00"
-        
-        try:
-            start_hour, start_min = map(int, start.split(":"))
-            end_hour, end_min = map(int, end.split(":"))
-            curr_hour, curr_min = map(int, current_time_str.split(":"))
-            
-            start_mins = start_hour * 60 + start_min
-            end_mins = end_hour * 60 + end_min
-            curr_mins = curr_hour * 60 + curr_min
-            
-            if start_mins > end_mins:
-                # Spans midnight
-                if curr_mins >= start_mins or curr_mins < end_mins:
-                    in_quiet_hours = True
-            else:
-                # Same day
-                if start_mins <= curr_mins < end_mins:
-                    in_quiet_hours = True
-                    
-        except Exception as e:
-            logger.error(f"[DELIVERY_ENGINE] Error parsing quiet hours: {e}")
-            
-        # If quiet hours are active, downgrade call/both to silent notification
-        if in_quiet_hours and channel in ("call", "both"):
-            if payload.get("ignore_quiet_hours") or payload.get("title", "") == "ROSE Proactive Call":
-                logger.info(f"[DELIVERY_ENGINE] Quiet hours active but call is forced (proactive/explicit). Allowing call for user {user.id}")
-            else:
-                logger.info(f"[DELIVERY_ENGINE] Quiet hours active ({start}-{end}). Downgrading {channel} to notification for user {user.id}")
-                channel = "notification"
-            
+        user_channel = getattr(user, "default_reminder_channel", None) if user else None
+        channel = explicit_channel if explicit_channel else (user_channel or "both")
+
+        # Quiet hours enforcement is intentionally disabled.
+        # Calls and notifications are always delivered at the scheduled time.
+        user_id = getattr(user, "id", payload.get("user_id", "unknown"))
+        logger.debug(f"[DELIVERY_ENGINE] Routing reminder for user {user_id}: channel={channel}")
+
         payload["channel"] = channel
         return payload

@@ -138,6 +138,56 @@ def test_permissions():
     check("None -> False", needs_permission_request(None), False)
 
 
+def test_user_reported_calling_and_voice_cases():
+    print("\n[7] User-reported calling, WhatsApp calling, voice notes & proactive delays")
+    from core.extractor.proactive_extractor import parse_proactive_command
+
+    loop = asyncio.new_event_loop()
+    try:
+        # 1. call Amma
+        res = loop.run_until_complete(parse_proactive_command("call Amma"))
+        check("call Amma is proactive make_call", res.get("intent_type"), "make_call")
+        check("call Amma contact is amma", res.get("action", {}).get("contact"), "amma")
+
+        # 2. call Donna
+        res = loop.run_until_complete(parse_proactive_command("call Donna"))
+        check("call Donna is proactive make_call", res.get("intent_type"), "make_call")
+        check("call Donna contact is donna", res.get("action", {}).get("contact"), "donna")
+
+        # 3. WhatsApp call Amma
+        res = loop.run_until_complete(parse_proactive_command("WhatsApp call Amma"))
+        check("WhatsApp call Amma is whatsapp_call", res.get("intent_type"), "whatsapp_call")
+        check("WhatsApp call Amma contact is amma", res.get("action", {}).get("contact"), "amma")
+
+        # 4. call Amma in WhatsApp
+        res = loop.run_until_complete(parse_proactive_command("call Amma in WhatsApp"))
+        check("call Amma in WhatsApp is whatsapp_call", res.get("intent_type"), "whatsapp_call")
+        check("call Amma in WhatsApp contact is amma", res.get("action", {}).get("contact"), "amma")
+
+        # 5. Voice note with channel in middle and end
+        vn_text = "send voice message in WhatsApp as I will call Amma right now to Amma in WhatsApp"
+        res = loop.run_until_complete(parse_proactive_command(vn_text))
+        check("Voice note is send_voice_note", res.get("intent_type"), "send_voice_note")
+        check("Voice note contact is amma", res.get("action", {}).get("contact"), "amma")
+        check("Voice note tts_text captured", res.get("action", {}).get("tts_text"), "i will call amma right now")
+
+        # 6. call me now
+        res = loop.run_until_complete(parse_proactive_command("call me now"))
+        check("call me now is proactive_call", res.get("intent_type"), "proactive_call")
+
+        # 7. call me in two minutes
+        res = loop.run_until_complete(parse_proactive_command("call me in two minutes"))
+        check("call me in two minutes is proactive_call", res.get("intent_type"), "proactive_call")
+        check("call me in two minutes delay is 120s", res.get("action", {}).get("delay_seconds"), 120)
+
+        # 8. call me in five minutes
+        res = loop.run_until_complete(parse_proactive_command("call me in five minutes"))
+        check("call me in five minutes is proactive_call", res.get("intent_type"), "proactive_call")
+        check("call me in five minutes delay is 300s", res.get("action", {}).get("delay_seconds"), 300)
+    finally:
+        loop.close()
+
+
 def main():
     test_contact_cleaning()
     test_user_message()
@@ -145,6 +195,7 @@ def main():
     test_sanitize_shapes()
     test_location_only_when_asked()
     test_permissions()
+    test_user_reported_calling_and_voice_cases()
     print(f"\n{'=' * 50}\nRESULT: {_PASS} passed, {_FAIL} failed\n{'=' * 50}")
     return 1 if _FAIL else 0
 

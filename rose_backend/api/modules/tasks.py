@@ -29,10 +29,24 @@ async def create_task(data: dict, user: User = Depends(get_current_user), db: As
     user_context = {"user_name": user.user_nickname or user.full_name}
     extracted = await extract_task(desc, user_context)
     deadline = None
-    raw_deadline = data.get("deadline") or extracted.get("deadline")
+    raw_deadline = data.get("deadline") or (extracted.get("deadline") if extracted else None)
     if raw_deadline:
-        try: deadline = datetime.fromisoformat(str(raw_deadline).replace("Z", "+00:00"))
-        except: pass
+        try:
+            deadline = datetime.fromisoformat(str(raw_deadline).replace("Z", "+00:00"))
+            if deadline.hour == 0 and deadline.minute == 0:
+                deadline = deadline.replace(hour=6, minute=0)
+        except Exception:
+            pass
+    if not deadline:
+        from zoneinfo import ZoneInfo
+        from datetime import timedelta, timezone
+        zone = ZoneInfo("Asia/Kolkata")
+        now_local = datetime.now(zone)
+        target_date = now_local.date()
+        if now_local.hour >= 6:
+            target_date += timedelta(days=1)
+        target_local = datetime.combine(target_date, datetime.min.time().replace(hour=6, minute=0), tzinfo=zone)
+        deadline = target_local.astimezone(timezone.utc).replace(tzinfo=None)
     task = Task(id=str(uuid.uuid4()), user_id=user.id,
         title=(data.get("title") or extracted.get("title") or desc[:200])[:500],
         description=data.get("description", extracted.get("description")),

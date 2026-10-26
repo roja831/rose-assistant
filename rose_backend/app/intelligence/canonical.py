@@ -634,11 +634,17 @@ class CanonicalUnderstanding:
 INTENT_TO_ACTION = {
     "CREATE_TASK": "create",
     "CREATE_MEDICATION": "create",
+    "UPDATE_MEDICATION": "update",
+    "DELETE_MEDICATION": "delete",
+    "READ_MEDICATION": "read",
+    "LOG_MEDICATION_TAKEN": "complete",
     "CREATE_EXPENSE": "create",
     "CREATE_BILL": "create",
     "CREATE_CALENDAR": "create",
     "CREATE_SHOPPING_ITEM": "create",
     "UPDATE_INVENTORY": "create",  # inventory upsert
+    "DELETE_INVENTORY": "delete",
+    "READ_INVENTORY": "read",
     "CREATE_REMINDER": "create",
     "SAVE_MEMORY": "create",
     "UPDATE": "update",

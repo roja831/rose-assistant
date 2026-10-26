@@ -3,6 +3,7 @@ import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../shared/widgets/glass_widgets.dart';
+import '../../../shared/widgets/server_config_dialog.dart';
 import '../../../core/theme/app_theme.dart';
 import '../providers/auth_provider.dart';
 
@@ -184,6 +185,18 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
               child: GlowOrb(color: Color(0xFFFF6B9D), size: 280, opacity: 0.12)),
             const Positioned(bottom: -100, right: -80,
               child: GlowOrb(color: Color(0xFF9B7FE8), size: 300, opacity: 0.1)),
+
+            Positioned(
+              top: 12,
+              right: 12,
+              child: SafeArea(
+                child: IconButton(
+                  icon: const Icon(Icons.dns_rounded, color: Colors.white70),
+                  tooltip: 'Server Connection',
+                  onPressed: () => showServerConfigDialog(context),
+                ),
+              ),
+            ),
 
             SafeArea(
               child: SingleChildScrollView(

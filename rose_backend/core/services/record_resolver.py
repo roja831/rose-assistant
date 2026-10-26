@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from loguru import logger
 
 from models.database import (
-    Medication, InventoryItem, CalendarEvent, Bill, Expense, Task, Contact
+    Medication, InventoryItem, CalendarEvent, Bill, Expense, Task, Contact, Habit
 )
 
 
@@ -54,13 +54,60 @@ class RecordResolver:
         phone: str | None = None,
     ) -> ResolutionResult:
         """
-        Resolves contacts and handles duplicate names.
-        If user provides a new phone for an existing name:
-        Alerts user that name already exists, and suggests a disambiguated name (e.g. 'Rahul 2' or 'Rahul (Work)').
+        Resolves contacts and handles duplicate numbers and duplicate names:
+        1. If phone number already exists under a contact:
+           - Same name: exact match.
+           - Different name: alerts that the number is already saved as '<name>', prompts to override/update.
+        2. If name already exists with a different phone number:
+           - Alerts that '<name>' already exists with '<existing_phone>', asks to update number or save as suggested disambiguated name (e.g. '<name> 2').
+        3. If unique: creates the contact.
         """
         clean_name = name.strip() if name else ""
         clean_phone = re.sub(r"[^\+0-9]", "", phone) if phone else None
 
+        # 1. Check if the PHONE NUMBER already exists under any contact for this user
+        if clean_phone:
+            phone_digits = re.sub(r"\D", "", clean_phone)
+            stmt_all_contacts = select(Contact).where(Contact.user_id == user_id)
+            all_contacts = (await db.execute(stmt_all_contacts)).scalars().all()
+            for c in all_contacts:
+                if not c.phone:
+                    continue
+                c_digits = re.sub(r"\D", "", c.phone)
+                # Compare exact digits or last 10 digits for phone equality
+                is_same_num = (c_digits == phone_digits) or (
+                    len(c_digits) >= 10 and len(phone_digits) >= 10 and c_digits[-10:] == phone_digits[-10:]
+                )
+                if is_same_num:
+                    if clean_name and c.name.strip().lower() == clean_name.lower():
+                        return ResolutionResult(
+                            status="exact_match",
+                            existing_record=c,
+                            suggested_action="none",
+                            message=f"Contact '{c.name}' is already saved with number {c.phone}.",
+                            metadata={"id": c.id, "name": c.name, "phone": c.phone},
+                        )
+                    elif clean_name and c.name.strip().lower() != clean_name.lower():
+                        return ResolutionResult(
+                            status="conflict",
+                            existing_record=c,
+                            suggested_action="override",
+                            suggested_name=clean_name,
+                            message=(
+                                f"This number ({clean_phone}) already exists and is saved as '{c.name}'. "
+                                f"Do you want to override and update it to '{clean_name}'?"
+                            ),
+                            metadata={
+                                "conflict_type": "number",
+                                "id": c.id,
+                                "existing_name": c.name,
+                                "existing_phone": c.phone,
+                                "new_name": clean_name,
+                                "new_phone": clean_phone,
+                            },
+                        )
+
+        # 2. Check if the NAME already exists
         if not clean_name:
             return ResolutionResult(status="unique", suggested_action="create")
 
@@ -85,9 +132,13 @@ class RecordResolver:
                 metadata={"name": clean_name, "phone": clean_phone},
             )
 
-        # Existing contact found
+        # Existing contact found with this name
         existing_phone = existing.phone or ""
-        if clean_phone and clean_phone == existing_phone:
+        clean_p_digits = re.sub(r"\D", "", clean_phone) if clean_phone else ""
+        exist_p_digits = re.sub(r"\D", "", existing_phone) if existing_phone else ""
+        if clean_phone and (clean_p_digits == exist_p_digits or (
+            len(clean_p_digits) >= 10 and len(exist_p_digits) >= 10 and clean_p_digits[-10:] == exist_p_digits[-10:]
+        )):
             return ResolutionResult(
                 status="exact_match",
                 existing_record=existing,
@@ -96,9 +147,8 @@ class RecordResolver:
                 metadata={"id": existing.id, "name": existing.name, "phone": existing.phone},
             )
 
-        if clean_phone and clean_phone != existing_phone:
+        if clean_phone:
             # Name exists but with a DIFFERENT phone number!
-            # Generate a suggested new name: e.g. "Rahul (Work)" or "Rahul 2"
             stmt_all = select(Contact.name).where(
                 Contact.user_id == user_id,
                 Contact.name.ilike(f"{clean_name}%"),
@@ -117,10 +167,11 @@ class RecordResolver:
                 suggested_action="clarify",
                 suggested_name=suggested,
                 message=(
-                    f"A contact named '{existing.name}' already exists with phone {existing.phone}. "
-                    f"Would you like to give another name, or should I save this number as '{suggested}'?"
+                    f"A contact named '{existing.name}' already exists with number {existing.phone}. "
+                    f"Would you like to update {existing.name}'s number to {clean_phone}, or save it as '{suggested}'?"
                 ),
                 metadata={
+                    "conflict_type": "name",
                     "id": existing.id,
                     "existing_name": existing.name,
                     "existing_phone": existing.phone,
@@ -298,21 +349,33 @@ class RecordResolver:
                     suggested_action="create_expense",
                     message=f"No pending bill found matching '{name}'.",
                 )
+            target_b = unpaid[0]
+            rem_bal = getattr(target_b, "remaining_balance", None)
+            if rem_bal is None or rem_bal == 0.0:
+                rem_bal = max(0.0, target_b.amount - getattr(target_b, "amount_paid", 0.0))
+            b_meta = {
+                "id": target_b.id,
+                "name": target_b.name,
+                "amount": target_b.amount,
+                "amount_paid": getattr(target_b, "amount_paid", 0.0),
+                "remaining_balance": rem_bal,
+            }
             if len(unpaid) == 1:
                 return ResolutionResult(
                     status="exact_match",
-                    existing_record=unpaid[0],
+                    existing_record=target_b,
                     suggested_action="pay",
-                    metadata={"id": unpaid[0].id, "name": unpaid[0].name, "amount": unpaid[0].amount},
+                    metadata=b_meta,
                 )
             # Multiple unpaid bills of same name -> pick closest due date
             unpaid.sort(key=lambda x: x.due_date if x.due_date else datetime.max)
+            target_b = unpaid[0]
             return ResolutionResult(
                 status="exact_match",
-                existing_record=unpaid[0],
+                existing_record=target_b,
                 suggested_action="pay",
-                message=f"Found {len(unpaid)} unpaid bills for '{name}'. Matching the due date {unpaid[0].due_date.strftime('%Y-%m-%d')}.",
-                metadata={"id": unpaid[0].id, "name": unpaid[0].name, "amount": unpaid[0].amount},
+                message=f"Found {len(unpaid)} unpaid bills for '{name}'. Matching the due date {target_b.due_date.strftime('%Y-%m-%d') if target_b.due_date else 'upcoming'}.",
+                metadata=b_meta,
             )
 
         # Creation check
@@ -339,26 +402,14 @@ class RecordResolver:
         category: str = "Other",
         idempotency_key: str | None = None,
         linked_bill_id: str | None = None,
+        linked_payment_id: str | None = None,
         date: datetime | None = None,
         **kwargs: Any,
     ) -> ResolutionResult:
         """
-        Protects against HTTP retries, linked bill duplicates, and duplicate entries within 5 minutes.
+        Protects against HTTP retries, duplicate payments, and duplicate entries within 5 minutes.
+        Allows multiple distinct partial payments on the same bill.
         """
-        if linked_bill_id:
-            stmt = select(Expense).where(
-                Expense.user_id == user_id,
-                Expense.linked_bill_id == linked_bill_id,
-            )
-            existing = (await db.execute(stmt)).scalars().first()
-            if existing:
-                return ResolutionResult(
-                    status="duplicate",
-                    existing_record=existing,
-                    suggested_action="none",
-                    message="An expense has already been recorded for this bill.",
-                )
-
         if idempotency_key:
             stmt = select(Expense).where(
                 Expense.user_id == user_id,
@@ -373,23 +424,56 @@ class RecordResolver:
                     message="Expense transaction already recorded with this reference.",
                 )
 
-        # 5-minute sliding window check for identical amount and description
-        cutoff = datetime.utcnow() - timedelta(minutes=5)
-        stmt = select(Expense).where(
-            Expense.user_id == user_id,
-            Expense.amount == amount,
-            Expense.created_at >= cutoff,
-        )
-        recent = (await db.execute(stmt)).scalars().all()
-        for r in recent:
-            if RecordResolver.normalize_name(r.description) == RecordResolver.normalize_name(description):
+        if linked_payment_id:
+            stmt = select(Expense).where(
+                Expense.user_id == user_id,
+                Expense.linked_payment_id == linked_payment_id,
+            )
+            existing = (await db.execute(stmt)).scalars().first()
+            if existing:
                 return ResolutionResult(
                     status="duplicate",
-                    existing_record=r,
-                    suggested_action="clarify",
-                    message=f"An expense of Rs. {amount} for '{description}' was just recorded a few moments ago. Record again?",
-                    metadata={"id": r.id},
+                    existing_record=existing,
+                    suggested_action="none",
+                    message="An expense has already been recorded for this specific payment.",
                 )
+
+        # For linked bill payments: prevent accidental double-tap (same amount on same bill within 2 minutes)
+        if linked_bill_id:
+            recent_cutoff = datetime.utcnow() - timedelta(minutes=2)
+            stmt = select(Expense).where(
+                Expense.user_id == user_id,
+                Expense.linked_bill_id == linked_bill_id,
+                Expense.amount == amount,
+                Expense.created_at >= recent_cutoff,
+            )
+            existing_recent = (await db.execute(stmt)).scalars().first()
+            if existing_recent:
+                return ResolutionResult(
+                    status="duplicate",
+                    existing_record=existing_recent,
+                    suggested_action="none",
+                    message=f"A payment of Rs. {amount} was just recorded for this bill a moment ago.",
+                )
+
+        # 5-minute sliding window check for identical amount and description (non-bill general expenses)
+        if not linked_bill_id:
+            cutoff = datetime.utcnow() - timedelta(minutes=5)
+            stmt = select(Expense).where(
+                Expense.user_id == user_id,
+                Expense.amount == amount,
+                Expense.created_at >= cutoff,
+            )
+            recent = (await db.execute(stmt)).scalars().all()
+            for r in recent:
+                if RecordResolver.normalize_name(r.description) == RecordResolver.normalize_name(description):
+                    return ResolutionResult(
+                        status="duplicate",
+                        existing_record=r,
+                        suggested_action="clarify",
+                        message=f"An expense of Rs. {amount} for '{description}' was just recorded a few moments ago. Record again?",
+                        metadata={"id": r.id},
+                    )
 
         return ResolutionResult(status="unique", suggested_action="create")
 
@@ -440,4 +524,30 @@ class RecordResolver:
                     metadata={"id": t.id, "title": t.title},
                 )
 
+        return ResolutionResult(status="unique", suggested_action="create")
+
+    # -- 8. Habit Resolution -------------------------------------------------
+    @staticmethod
+    async def resolve_habit(
+        db: AsyncSession,
+        user_id: str,
+        title: str,
+    ) -> ResolutionResult:
+        """
+        Resolves habits and prevents duplicate habit creation.
+        """
+        clean_title = RecordResolver.normalize_name(title)
+        if not clean_title:
+            return ResolutionResult(status="not_found", message="No habit title provided.")
+        stmt = select(Habit).where(Habit.user_id == user_id)
+        habits = (await db.execute(stmt)).scalars().all()
+        for h in habits:
+            if RecordResolver.normalize_name(h.title) == clean_title:
+                return ResolutionResult(
+                    status="duplicate",
+                    existing_record=h,
+                    suggested_action="clarify",
+                    message=f"Habit '{h.title}' is already being tracked.",
+                    metadata={"id": h.id, "title": h.title},
+                )
         return ResolutionResult(status="unique", suggested_action="create")

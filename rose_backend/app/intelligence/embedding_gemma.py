@@ -234,6 +234,10 @@ INTENT_PROTOTYPES: dict[str, dict[str, Any]] = {
             "finish project presentation before tomorrow",
             "need to prepare quarterly report by end of week",
             "hand in the research paper on Monday",
+            "remind me to mark attendance daily at 10 p.m.",
+            "submit attendance daily at 10 p.m.",
+            "mark attendance on Monday, Tuesday, Wednesday at 10 pm",
+            "remind me to submit attendance everyday at 10pm",
             "assignment submit cheyyanam friday",
             "project report finish cheyyuka",
         ],
@@ -674,120 +678,47 @@ class EmbeddingGemmaClassifier:
         )
         has_med_keyword = bool(re.search(rf"\b({med_keywords})\b", text, re.IGNORECASE))
         has_dosage = bool(re.search(r"\b\d+\s*(?:mg|ml|mcg|iu)\b", text, re.IGNORECASE))
-        if has_med_keyword or has_dosage or (domain == "MEDICATION" and intent == "CREATE_MEDICATION"):
-            freq = "daily"
-            if re.search(r"\btwice\s+(?:a\s+)?day\b|\b2\s+times\b", text, re.IGNORECASE):
-                freq = "twice daily"
-            elif re.search(r"\bthree\s+times\b|\bthrice\b", text, re.IGNORECASE):
-                freq = "thrice daily"
-            elif re.search(r"\bweekly\b", text, re.IGNORECASE):
-                freq = "weekly"
+        is_task_conflict = bool(re.search(r"\b(attendance|homework|assignment|project|report|exam|class|lecture|meeting|office|lesson|submission)\b", text, re.IGNORECASE))
+        if (has_med_keyword or has_dosage or (domain == "MEDICATION" and intent == "CREATE_MEDICATION")) and not (is_task_conflict and not (has_med_keyword or has_dosage)):
+            from app.intelligence.medication_schedule import parse_schedule_metadata, extract_medication_name
 
-            # ── 1. Time extraction: require explicit time indicator (:MM, am/pm, or 'at \d+') ──
-            tm = re.search(
-                r"\b(\d{1,2}):(\d{2})\s*([ap]\.?m\.?)?\b"
-                r"|\b(\d{1,2})\s*([ap]\.?m\.?)\b"
-                r"|\bat\s+(\d{1,2})\b",
-                text, re.IGNORECASE,
-            )
-            hr, mn = 8, 0
-            if tm:
-                if tm.group(1):  # HH:MM (with optional am/pm)
-                    hr = int(tm.group(1))
-                    mn = int(tm.group(2) or 0)
-                    sfx = (tm.group(3) or "").lower().replace(".", "")
-                elif tm.group(4):  # HH am/pm
-                    hr = int(tm.group(4))
-                    mn = 0
-                    sfx = (tm.group(5) or "").lower().replace(".", "")
-                elif tm.group(6):  # at HH
-                    hr = int(tm.group(6))
-                    mn = 0
-                    sfx = ""
-                else:
-                    sfx = ""
-                if sfx == "pm" and hr != 12:
-                    hr += 12
-                elif sfx == "am" and hr == 12:
-                    hr = 0
-            time_formatted = f"{hr:02d}:{mn:02d}"
+            meta = parse_schedule_metadata(text)
+            med_name = extract_medication_name(text, meta)
 
-            # ── 2. Dosage extraction: handle number + unit or "take 2 Vitamin E tablets" ──
-            _WORD_TO_NUM_MAP = {
-                "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
-                "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
-            }
-            dosage = "1 tablet"
-            # Pattern A: direct "500mg", "2 tablets", "two pills"
-            m_dose = re.search(
-                r"\b((?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten)\s*"
-                r"(?:mg|ml|mcg|iu|tablets?|pills?|capsules?|drops?|spoons?|puffs?))\b",
-                text, re.IGNORECASE,
-            )
-            if m_dose:
-                dose_str = m_dose.group(1).strip()
-                for w, n in _WORD_TO_NUM_MAP.items():
-                    if dose_str.lower().startswith(w):
-                        dose_str = re.sub(rf"^{w}\b", str(n), dose_str, flags=re.IGNORECASE)
-                        break
-                dosage = dose_str
-            else:
-                # Pattern B: Number before medication name: "take 2 Vitamin E tablets"
-                m_pre = re.search(
-                    r"\b(\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
-                    r"(?:[A-Za-z0-9\s]{1,30}?)\s*(tablets?|pills?|capsules?|drops?|spoons?|puffs?)\b",
-                    text, re.IGNORECASE,
-                )
-                if m_pre:
-                    q_raw = m_pre.group(1).lower()
-                    q_num = _WORD_TO_NUM_MAP.get(q_raw) or int(float(q_raw))
-                    u_str = m_pre.group(2).lower()
-                    if q_num == 1 and u_str.endswith("s") and not u_str.endswith("ss"):
-                        u_str = u_str[:-1]
-                    elif q_num > 1 and not u_str.endswith("s"):
-                        u_str = u_str + "s"
-                    dosage = f"{q_num} {u_str}"
+            # Construct summary dosage string e.g. "500mg, 1 tablet" or "2 tablets"
+            dose_parts = []
+            if meta.get("strength"):
+                dose_parts.append(meta["strength"])
+            qty = meta.get("dose_quantity", "1")
+            unit = meta.get("dose_unit", "tablet")
+            qty_part = f"{qty} {unit}".strip()
+            if qty_part and qty_part not in dose_parts:
+                dose_parts.append(qty_part)
+            dosage_str = ", ".join(dose_parts) if dose_parts else "1 tablet"
 
-            # ── 3. Medicine name extraction ──
-            name_clean = text
-            # Strip introductory conversation prefixes
-            name_clean = re.sub(
-                r"^(?:\s*it'?s|\s*that'?s|\s*it\s+is|\s*that\s+is|\s*actually|\s*i\s+mean|\s*no,?\s+)?\s*",
-                "", name_clean, flags=re.IGNORECASE,
-            )
-            name_clean = re.sub(
-                r"\b(?:i\s+)?(?:need\s+to|have\s+to|want\s+to|must|remind\s+(?:me\s+)?to|please)?\s*(?:take|have|consume|drink|schedule)\b",
-                "", name_clean, flags=re.IGNORECASE,
-            )
-            name_clean = re.sub(r"\b(?:everyday|daily|every\s+day|weekly|twice\s+a\s+day|thrice\s+a\s+day)\b", "", name_clean, flags=re.IGNORECASE)
-            name_clean = re.sub(r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?)?\b", "", name_clean, flags=re.IGNORECASE)
-            name_clean = re.sub(r"\b\d{1,2}:\d{2}\s*(?:am|pm|a\.m\.?|p\.m\.?)?\b", "", name_clean, flags=re.IGNORECASE)
-            name_clean = re.sub(r"\b\d{1,2}\s*(?:am|pm|a\.m\.?|p\.m\.?)\b", "", name_clean, flags=re.IGNORECASE)
-
-            # Strip verbatim dosage if in string (e.g. "500mg")
-            if dosage and dosage.lower() in name_clean.lower():
-                name_clean = re.sub(re.escape(dosage), "", name_clean, flags=re.IGNORECASE)
-
-            # Strip leading numbers or word numbers ("2 " or "two ")
-            name_clean = re.sub(r"^(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten)\s+", "", name_clean.strip(), flags=re.IGNORECASE)
-
-            # Strip articles EXCEPT when following 'vitamin' (e.g. Vitamin A must NOT lose its 'A')
-            name_clean = re.sub(r"\b(?:my|the|an|to)\b", "", name_clean, flags=re.IGNORECASE)
-            name_clean = re.sub(r"(?<!vitamin\s)\ba\b", "", name_clean, flags=re.IGNORECASE)
-
-            name_clean = name_clean.strip(" ,.-")
-            if not name_clean:
-                name_clean = "Medication"
-            else:
-                name_clean = name_clean.title()
+            instructions = meta.get("food_timing") or meta.get("food_instruction")
 
             return {
                 "_module": "medication",
-                "name": name_clean,
-                "dosage": dosage,
-                "time": time_formatted,
-                "frequency": freq,
-                "instructions": None,
+                "explicit": meta.get("explicit", []),
+                "name": med_name,
+                "dosage": dosage_str,
+                "strength": meta.get("strength"),
+                "dosage_form": meta.get("dosage_form"),
+                "dose_quantity": meta.get("dose_quantity"),
+                "dose_unit": meta.get("dose_unit"),
+                "route": meta.get("route"),
+                "site": meta.get("site"),
+                "time": meta.get("time", "09:00"),
+                "times": meta.get("times", [meta.get("time", "09:00")]),
+                "frequency": meta.get("frequency", "daily"),
+                "recurrence_rule": meta.get("recurrence_rule", "daily"),
+                "days": meta.get("days"),
+                "specific_dates": meta.get("specific_dates"),
+                "food_instruction": meta.get("food_instruction"),
+                "food_timing": meta.get("food_timing"),
+                "stock_quantity": meta.get("stock_quantity"),
+                "instructions": instructions,
             }
 
         # ─── ROUTINE / TIMELINE ──────────────────────────────────────────

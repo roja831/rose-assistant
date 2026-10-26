@@ -114,6 +114,70 @@ Return ONLY valid JSON or null if no reminder:
     return None
 
 
+def _is_category_candidate(category: str, t_low: str) -> bool:
+    """Pre-filter categories based on high-precision keyword patterns.
+    Avoids firing 11 LLM calls when a message only mentions medication or a bill.
+    """
+    if category == "medication":
+        return any(k in t_low for k in (
+            "med", "pill", "tablet", "capsule", "syrup", "drops", "dose", "dosage",
+            "mg", "ml", "take ", "taking", "prescription", "doctor", "ointment",
+            "insulin", "vitamin", "paracetamol", "aspirin", "antibiotic", "medicine",
+            "citrus", "tablets", "pharma", "painkiller",
+        ))
+    if category == "expense":
+        return any(k in t_low for k in (
+            "rs", "rupee", "rupees", "₹", "$", "dollar", "euro", "spent", "cost",
+            "paid", "bought for", "expense", "price", "bill of", "paid for",
+        ))
+    if category == "bill":
+        return any(k in t_low for k in (
+            "bill", "rent", "electricity", "current bill", "water bill", "wifi",
+            "broadband", "recharge", "due", "pay bill", "postpaid", "prepaid",
+            "subscription", "emi", "premium", "fees", "fee",
+        ))
+    if category in ("inventory", "shopping"):
+        return any(k in t_low for k in (
+            "buy", "shopping", "groceries", "grocery", "out of", "running low",
+            "stock", "supermarket", "store", "market", "kg", "packet", "litre",
+            "liter", "bottle", "milk", "rice", "sugar", "oil", "bread", "eggs",
+            "vegetables", "fruits", "need to buy", "add to list", "shopping list",
+        ))
+    if category == "calendar":
+        return any(k in t_low for k in (
+            "meeting", "appointment", "interview", "flight", "train", "conference",
+            "event", "calendar", "party", "dinner", "lunch", "wedding",
+            "anniversary", "exam", "class", "lecture", "seminar", "webinar",
+        ))
+    if category == "timeline":
+        return any(k in t_low for k in (
+            "happened", "went to", "visited", "met with", "attended", "today i ",
+            "yesterday i ", "finished ", "completed ", "did today",
+        ))
+    if category == "habit":
+        return any(k in t_low for k in (
+            "every", "daily", "always", "habit", "routine", "regularly",
+            "each day", "each week", "mondays", "tuesdays", "wednesdays",
+            "thursdays", "fridays", "saturdays", "sundays",
+        ))
+    if category == "reminder":
+        return any(k in t_low for k in (
+            "remind", "reminder", "wake me", "alarm", "at 10", "at 5", "at 6",
+            "at 7", "at 8", "at 9", "at 11", "at 12", "at 1", "at 2", "at 3", "at 4",
+            " am", " pm", "morning", "evening", "tonight", "tomorrow",
+        ))
+    if category == "schedule_call":
+        return any(k in t_low for k in (
+            "call me", "schedule a call", "give me a call", "voice call me",
+        ))
+    if category == "task":
+        return any(k in t_low for k in (
+            "task", "todo", "need to", "have to", "must", "submit", "finish",
+            "prepare", "send", "write", "do the", "complete", "work on",
+        ))
+    return True
+
+
 # ─── Multi-Category Pipeline ─────────────────────────────────────────────────
 
 async def extract_and_classify_all(
@@ -170,7 +234,7 @@ async def extract_and_classify_all(
     # and then all hit the cloud limiter simultaneously (429 cascade). 3 at a
     # time keeps the background pipeline fast without rate-limit collisions,
     # while the visible reply is already streaming.
-    _extract_sem = asyncio.Semaphore(3)
+    _extract_sem = asyncio.Semaphore(2)
 
     async def _capped(category, extractor, *args):
         async with _extract_sem:
@@ -184,21 +248,30 @@ async def extract_and_classify_all(
             logger.info(f"[UNIFIED_EXTRACT] Skipping structured extractors (proactive action command)")
         results = []
     else:
-        # Run all extractors concurrently (bounded)
-        results = await asyncio.gather(
-            _capped("task", extract_task, text, user_context),
-            _capped("habit", extract_habit, text),
-            _capped("medication", extract_medication, text),
-            _capped("expense", extract_expense, text),
-            _capped("calendar", extract_calendar_event, text),
-            _capped("timeline", extract_timeline_event, text),
-            _capped("inventory", extract_inventory, text),
-            _capped("bill", extract_bill, text),
-            _capped("shopping", extract_shopping, text),
-            _capped("reminder", extract_reminder, text),
-            _capped("schedule_call", extract_call_schedule, text),
-            return_exceptions=True,
-        )
+        # Filter candidate categories by keyword patterns so we don't spam 11 LLM calls at once
+        candidate_coros = []
+        all_extractors = [
+            ("medication", extract_medication, (text,)),
+            ("task", extract_task, (text, user_context)),
+            ("habit", extract_habit, (text,)),
+            ("reminder", extract_reminder, (text,)),
+            ("bill", extract_bill, (text,)),
+            ("expense", extract_expense, (text,)),
+            ("calendar", extract_calendar_event, (text,)),
+            ("inventory", extract_inventory, (text,)),
+            ("shopping", extract_shopping, (text,)),
+            ("timeline", extract_timeline_event, (text,)),
+            ("schedule_call", extract_call_schedule, (text,)),
+        ]
+        for cat, ext_fn, args in all_extractors:
+            if _is_category_candidate(cat, t_low):
+                candidate_coros.append(_capped(cat, ext_fn, *args))
+
+        if not candidate_coros:
+            # Fallback if nothing specific matched: try task
+            candidate_coros.append(_capped("task", extract_task, text, user_context))
+
+        results = await asyncio.gather(*candidate_coros, return_exceptions=True)
 
     for result in results:
         if isinstance(result, Exception):

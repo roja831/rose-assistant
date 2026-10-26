@@ -382,15 +382,31 @@ _WEEKDAY_MAP = {
 }
 
 
+_NUMBER_WORDS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
+    "fifty": 50, "sixty": 60, "a": 1, "an": 1, "couple": 2, "few": 3,
+}
+
+
 def _parse_delay_seconds(text_lower: str) -> int | None:
     """Parse 'after/in <N> minutes/hours/seconds' → seconds, or None."""
+    num_pattern = r"(?:\d+|" + "|".join(_NUMBER_WORDS.keys()) + r")"
     m = re.search(
-        r"\b(?:after|in)\s+(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b",
+        rf"\b(?:after|in)\s+({num_pattern})\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b",
         text_lower,
     )
     if not m:
         return None
-    amount = int(m.group(1))
+    raw_amount = m.group(1).lower()
+    if raw_amount.isdigit():
+        amount = int(raw_amount)
+    else:
+        amount = _NUMBER_WORDS.get(raw_amount, 1)
+
     unit = m.group(2)
     if unit.startswith("sec"):
         return amount
@@ -592,23 +608,24 @@ def _extract_voice_note_targets(text_lower: str) -> tuple[str | None, str | None
     'send a voice message to Arya in WhatsApp'                  -> ('arya', None)
     'voice message Arya in WhatsApp about calling her in 10 min' -> ('arya', 'calling her in 10 min')
     'send a voice note to amma saying I will be late'           -> ('amma', 'I will be late')
+    'send voice message in WhatsApp as I will call Amma right now to Amma in WhatsApp' -> ('amma', 'i will call amma right now')
 
-    The recipient may come with a preposition ("to/for Arya") or directly after
-    the voice-note phrase ("voice message Arya in WhatsApp") — both are handled,
-    and the spoken body is taken from about/saying/that/regarding/telling.
+    The recipient may come with a preposition ("to/for Arya"), directly after
+    the voice-note phrase, or at the end of the sentence. Spoken body is taken
+    from as/saying/about/that/regarding/telling/with message.
     """
     _STOP = (
-        r"(?=\s+(?:on|in|via|through|using|about|saying|that|and|please|now|regarding"
+        r"(?=\s+(?:on|in|via|through|using|about|saying|that|as|and|please|now|regarding"
         r"|telling|for|with|to)\b|[,.;:]|$)"
     )
     contact: str | None = None
 
+    # First attempt: directly after voice note phrase: "voice note to Amma", "voice message Amma"
     m = re.search(
         r"\b" + _VOICE_NOTE_WORD + r"\s+(?:to|for)\s+(?:my\s+)?([a-z][a-z0-9._'\- ]{1,40}?)" + _STOP,
         text_lower,
     )
     if not m:
-        # No preposition: "voice message Arya in WhatsApp"
         m = re.search(
             r"\b" + _VOICE_NOTE_WORD + r"\s+(?:to\s+|for\s+)?(?:my\s+)?"
             r"([a-z][a-z0-9._'\- ]{1,40}?)" + _STOP,
@@ -619,18 +636,34 @@ def _extract_voice_note_targets(text_lower: str) -> tuple[str | None, str | None
         if (
             candidate
             and not _is_channel_only(candidate)
-            and not re.match(r"^(?:in|on|about|regarding|saying|telling|for|to|with)\b", candidate, re.IGNORECASE)
+            and not re.match(r"^(?:in|on|about|regarding|saying|that|as|telling|for|to|with)\b", candidate, re.IGNORECASE)
         ):
             contact = candidate
 
+    # Second attempt: if contact was not found or was swallowed by channel, search for "to/for <contact>" anywhere
+    if not contact:
+        for m_all in re.finditer(r"\b(?:to|for)\s+(?:my\s+)?([a-z][a-z0-9._'\- ]{1,40}?)(?=[,.;:]|\s+(?:on|in|via|saying|as|that|please|now)\b|$)", text_lower):
+            cand = _clean_contact_name(m_all.group(1))
+            if cand and not _is_channel_only(cand) and cand.lower() not in ("voice message", "voice note"):
+                contact = cand
+                break
+
     spoken: str | None = None
     m_txt = re.search(
-        r"\b(?:about|saying|saying that|that|regarding|telling(?:\s+(?:her|him|them))?)\s+"
+        r"\b(?:about|saying|saying that|that|as|regarding|with message|telling(?:\s+(?:her|him|them))?)\s+"
         r"['\"]?(.{2,220}?)['\"]?(?:[.!?]|$)",
         text_lower,
     )
     if m_txt:
         candidate_txt = re.sub(r"\s+", " ", m_txt.group(1)).strip(" .,'\"")
+        # If text ends with "to <contact>" or "to <contact> in whatsapp", strip it
+        if contact:
+            candidate_txt = re.sub(
+                rf"\s+to\s+{re.escape(contact.lower())}(?:\s+(?:in|on|via)\s+\w+)?\s*$",
+                "",
+                candidate_txt,
+                flags=re.IGNORECASE,
+            ).strip()
         # Drop a trailing channel mention ("call me back on whatsapp").
         candidate_txt = re.sub(
             r"\s+(?:on|in|via|through|using)\s+"
@@ -990,13 +1023,19 @@ async def parse_proactive_command(text: str) -> dict:
 
     # ── "call me now" / "call me in 5 mins" → ROSE calls YOU ──
     # (rings the user's device via an incoming_call, not by dialing a number)
-    if re.search(r"\bcall( me)?\b", text_lower):
-        # Skip if it's a conditional (let LLM handle monitor_notification)
-        is_conditional = any(k in text_lower for k in ("if", "when", "watch", "monitor", "alert"))
-        
-        # Make sure it's not "call someone else"
-        if not is_conditional and (re.search(r"\bcall( me)?\s+(now|right now|immediately|asap|urgently|in\s+\d+|after\s+\d+|at\s+\d+)\b", text_lower) or \
-           (re.search(r"\bcall me\b", text_lower) and not re.search(r"\bcall me\s+[a-z]", text_lower))):
+    call_me_m = re.search(r"\b(?:call me|give me a call|ring me)\b", text_lower)
+    is_conditional = any(k in text_lower for k in ("if", "when", "watch", "monitor", "alert"))
+    if call_me_m and not is_conditional:
+        after_call_me = text_lower[call_me_m.end():].strip()
+        num_word_re = r"(?:\d+|" + "|".join(_NUMBER_WORDS.keys()) + r")"
+        is_calling_user = (
+            not after_call_me
+            or re.match(r"^(now|right now|immediately|asap|urgently|please)\b", after_call_me)
+            or re.match(rf"^(in|after|at|within)\s+{num_word_re}\b", after_call_me)
+            or re.match(r"^(in|after|at|within)\b", after_call_me)
+            or re.match(r"^(back|again)\b", after_call_me)
+        )
+        if is_calling_user:
             delay = _parse_delay_seconds(text_lower)
             scheduled_at = _parse_scheduled_send_at(text_lower)
             action = {"type": "call", "tts_message": "ROSE is calling you now", "contact": None}
@@ -1014,7 +1053,7 @@ async def parse_proactive_command(text: str) -> dict:
                 },
                 "action": action,
                 "permissions_needed": [],
-                "confidence": 0.9,
+                "confidence": 0.95,
             }
 
     # ── WhatsApp voice/video call ────────────────────────────────────────────
@@ -1070,11 +1109,12 @@ async def parse_proactive_command(text: str) -> dict:
     # ── "call dona" / "call my brother" / "call mom now" → make_call ──
     # Simple name capture: "call <someone>" (optionally with a delay).
     # Negative lookbehind prevents "i will call you later" from extracting "you later".
-    call_match = re.search(r"(?<!i will )(?<!i'll )\bcall(?: me)?\s+([a-z0-9][a-z0-9 .'+]{1,40}?)(?:\s+now|\s+immediately|\s+in\s+\d+.*|\s+after\s+\d+.*|\s+at\s+\d+.*)?$", text_lower)
+    call_match = re.search(r"(?<!i will )(?<!i'll )\bcall(?: me)?\s+([a-z0-9][a-z0-9 .'+]{1,40}?)(?:\s+now|\s+immediately|\s+in\s+.*|\s+after\s+.*|\s+at\s+.*)?$", text_lower)
     if call_match:
         raw_contact = call_match.group(1).strip()
+        num_word_re = r"(?:\d+|" + "|".join(_NUMBER_WORDS.keys()) + r")"
         # If the contact is literally just "in 5 minutes", this should have been proactive_call
-        if re.match(r"^(in|after|at)\s+\d+", raw_contact):
+        if re.match(rf"^(in|after|at)\s+{num_word_re}\b", raw_contact) or re.match(r"^(in|after|at)\s+\d+", raw_contact):
             pass # Skip, likely "call in 5 minutes" which is handled above
         else:
             name = _clean_contact_name(raw_contact)

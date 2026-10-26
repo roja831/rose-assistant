@@ -1,17 +1,18 @@
 import sqlite3
 
-con = sqlite3.connect('rose.db')
+con = sqlite3.connect("rose.db")
 cur = con.cursor()
-print("TASKS:")
-for r in cur.execute("SELECT id, user_id, title, status, deadline FROM tasks WHERE title LIKE '%aspirin%' OR title LIKE '%blood pressure%'").fetchall():
-    print(" ", r)
+tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+print("Existing tables:", tables)
 
-print("HABITS:")
-for r in cur.execute("SELECT id, user_id, title, description, context FROM habits WHERE title LIKE '%aspirin%' OR title LIKE '%blood pressure%'").fetchall():
-    print(" ", r)
+if "bills" in tables:
+    cur.execute("PRAGMA table_info(bills)")
+    print("Bills cols:", [c[1] for c in cur.fetchall()])
 
-print("TIMELINE:")
-for r in cur.execute("SELECT id, user_id, title, type, start_time FROM timeline_events WHERE title LIKE '%aspirin%' OR title LIKE '%blood pressure%'").fetchall():
-    print(" ", r)
+if "expenses" in tables:
+    cur.execute("PRAGMA table_info(expenses)")
+    print("Expenses cols:", [c[1] for c in cur.fetchall()])
 
-con.close()
+if "monthly_budgets" in tables:
+    cur.execute("PRAGMA table_info(monthly_budgets)")
+    print("MonthlyBudgets cols:", [c[1] for c in cur.fetchall()])

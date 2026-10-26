@@ -96,7 +96,11 @@ class EventBusService {
           final title = payload['title'] ?? 'ROSE Reminder';
           final isBriefing = payload['briefing'] == true;
           final rawCallType = payload['call_type'] as String?;
-          final callType = (rawCallType == 'check_in' || isBriefing) ? 'check_in' : 'reminder';
+          final callType = (rawCallType == 'voice_call' || rawCallType == 'proactive_call')
+              ? 'voice_call'
+              : (rawCallType == 'check_in' || isBriefing)
+                  ? 'check_in'
+                  : 'reminder';
           final itemId = (payload['item_id'] ??
               payload['task_id'] ??
               payload['med_id'] ??
@@ -210,6 +214,14 @@ class EventBusService {
           // me", "send location to brother on WhatsApp") and created a rule.
           // Fire the on-device permission/action flow.
           ProactiveEventBus.instance.emit(data);
+        } else if (data['type'] == 'email_assistant_update') {
+          // Real email inbox sync completed or new email action logged
+          ProactiveEventBus.instance.emit(data);
+          ChatIntentBroadcaster.instance.emit('email_assistant');
+        } else if (data['type'] == 'contact_updated') {
+          // Backend updated or created a contact alias
+          ProactiveEventBus.instance.emit(data);
+          ChatIntentBroadcaster.instance.emit('contacts');
         } else if (data['type'] == 'proactive_scheduled_action') {
           // A delayed/scheduled proactive action ("send on WhatsApp in 3
           // minutes", "at 7pm on monday") just fired — execute it now.

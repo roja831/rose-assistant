@@ -27,6 +27,7 @@ import '../../features/call/screens/incoming_call_screen.dart';
 import '../../features/call/screens/checklist_call_screen.dart';
 import '../../features/gallery_search/screens/gallery_search_screen.dart';
 import '../../features/email_assistant/screens/email_assistant_screen.dart';
+import '../../features/youtube_learning/screens/youtube_learning_screen.dart';
 import '../../shared/screens/splash_screen.dart';
 
 class RouterNotifier extends ChangeNotifier {
@@ -168,6 +169,7 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       GoRoute(path: '/hurry', builder: (_, __) => const HurryModeScreen()),
       GoRoute(path: '/gallery-search', builder: (_, __) => const GallerySearchScreen()),
       GoRoute(path: '/email-assistant', builder: (_, __) => const EmailAssistantScreen()),
+      GoRoute(path: '/youtube-learning', builder: (_, __) => const YouTubeLearningScreen()),
       GoRoute(path: '/settings', builder: (_, __) => const SettingsScreen()),
     ],
     errorBuilder: (context, state) => Scaffold(

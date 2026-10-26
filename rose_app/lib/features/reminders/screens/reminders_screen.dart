@@ -65,7 +65,7 @@ class _RemindersScreenState extends ConsumerState<RemindersScreen> {
   void initState() {
     super.initState();
     _domainChanges = ChatIntentBroadcaster.instance.stream.listen((module) {
-      if (module == 'reminder' && mounted) {
+      if ((module == 'reminder' || module == 'reminders') && mounted) {
         ref.invalidate(remindersProvider(_selectedFilter));
       }
     });

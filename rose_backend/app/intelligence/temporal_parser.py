@@ -153,10 +153,6 @@ def normalize_time(time_text: str | None) -> Optional[str]:
 
 
 # ─── Dose schedules ───────────────────────────────────────────────────────────
-# "twice a day" used to be thrown away, so a twice-daily medicine got ONE row
-# at the 08:00 default and the second dose was never reminded (and the timeline
-# only ever showed one entry). These helpers derive the real dose times.
-
 # Conventional slots for N doses per day.
 _DOSE_LADDER = {
     1: ["08:00"],

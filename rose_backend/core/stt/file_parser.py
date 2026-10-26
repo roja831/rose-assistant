@@ -114,8 +114,9 @@ def _optimize_image_for_vision(data: bytes, max_dim: int = 800) -> bytes:
     while preserving document readability.
     """
     try:
-        from PIL import Image
+        from PIL import Image, ImageFile
         import io
+        ImageFile.LOAD_TRUNCATED_IMAGES = True
         img = Image.open(io.BytesIO(data))
         if img.mode not in ("RGB", "L"):
             img = img.convert("RGB")

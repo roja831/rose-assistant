@@ -61,6 +61,10 @@ ephemeral/
 **/android/app/release/
 *.keystore
 *.jks
+*.apk
+*.mp4
+rose_backend/static/youtube_frames/
+rose_backend/scratch/exports/
 
 # ─── iOS / macOS ───────────────────────────────────────────
 .DS_Store

@@ -119,7 +119,11 @@ def test_have_style_with_a_deadline_is_NOT_a_read():
 )
 def test_generic_add_create_phrases_never_become_tasks(message):
     hit = detect_write_command(message)
-    assert not hit or hit.get("module") != "task"
+    if isinstance(hit, list):
+        for h in hit:
+            assert h.get("module") != "task"
+    else:
+        assert not hit or hit.get("module") != "task"
 
 
 def test_task_due_tomorrow_is_created_not_marked_done():

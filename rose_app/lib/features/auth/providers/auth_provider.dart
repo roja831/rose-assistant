@@ -195,6 +195,22 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
     }
   }
 
+  Future<void> deleteAccount() async {
+    try {
+      await _api.delete('/api/auth/account');
+    } catch (e) {
+      log.err('Failed to delete account on backend: $e');
+      throw _parseError(e);
+    }
+    await _storage.deleteAll();
+    state = const AsyncData(AuthState());
+    try {
+      _invalidateUserData();
+    } catch (e) {
+      log.err('Failed to invalidate user data on deleteAccount: $e');
+    }
+  }
+
   void _invalidateUserData() {
     // Note: conversationsProvider and messagesProvider already watch
     // currentUserProvider (which watches authStateProvider). When authStateProvider

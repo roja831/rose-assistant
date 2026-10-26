@@ -11,9 +11,11 @@ from sqlalchemy import select, or_, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.database import (
-    User, Task, Expense, Bill, Medication, CalendarEvent,
-    InventoryItem, ShoppingItem, MonthlyBudget, Memory, SemanticMemoryIndex, ReminderCall
+    User, Task, Expense, Bill, BillPayment, Medication, CalendarEvent,
+    InventoryItem, ShoppingItem, MonthlyBudget, DailyBudget, Memory, SemanticMemoryIndex, ReminderCall,
+    Habit, TimelineEvent
 )
+from core.services.record_resolver import RecordResolver
 from api.chat import _safe_parse_dt
 
 # --- Helper for frontend reminders ---
@@ -206,7 +208,7 @@ async def process_actions(actions: list[dict], user_id: str, db: AsyncSession, s
                                 ).order_by(model.created_at.desc()))).scalars().first()
                                 pre_mutation_id = target.id if target else None
                     res = await _dispatch_domain_action(
-                        module, action, entities, user_id, db, skip_duplicate_check
+                        module, action, entities, user_id, db, skip_duplicate_check, raw_user_text=raw_user_text
                     )
                     if res.get("status") == "success":
                         if pre_mutation_id and isinstance(res.get("data"), dict):
@@ -251,7 +253,7 @@ class _DomainActionFailure(Exception):
     pass
 
 
-async def _dispatch_domain_action(module, action, entities, user_id, db, skip_duplicate_check):
+async def _dispatch_domain_action(module, action, entities, user_id, db, skip_duplicate_check, raw_user_text=""):
     targeted = None
     if entities.get("id") and action in {"update", "delete", "mark_done", "complete", "mark_paid"}:
         targeted = await _mutate_targeted_record(module, action, entities, user_id, db)
@@ -259,8 +261,8 @@ async def _dispatch_domain_action(module, action, entities, user_id, db, skip_du
         return targeted
     handlers = {
         "task": lambda: _process_task(action, entities, user_id, db, skip_duplicate_check),
-        "expense": lambda: _process_expense(action, entities, user_id, db),
-        "bill": lambda: _process_bill(action, entities, user_id, db, skip_duplicate_check),
+        "expense": lambda: _process_expense(action, entities, user_id, db, raw_user_text=raw_user_text),
+        "bill": lambda: _process_bill(action, entities, user_id, db, skip_duplicate_check, raw_user_text=raw_user_text),
         "medication": lambda: _process_medication(action, entities, user_id, db),
         "calendar": lambda: _process_calendar(action, entities, user_id, db),
         "timeline": lambda: _process_timeline(action, entities, user_id, db),
@@ -268,6 +270,7 @@ async def _dispatch_domain_action(module, action, entities, user_id, db, skip_du
         "inventory": lambda: _process_inventory(action, entities, user_id, db),
         "shopping": lambda: _process_shopping(action, entities, user_id, db),
         "memory": lambda: _process_memory(action, entities, user_id, db),
+        "habit": lambda: _process_habit(action, entities, user_id, db),
     }
     handler = handlers.get(module)
     return await handler() if handler else {"status": "error", "message": f"Unknown module {module}"}
@@ -323,6 +326,7 @@ async def _mutate_targeted_record(module: str, action: str, entities: dict,
         "medication": Medication, "calendar": CalendarEvent,
         "timeline": TimelineEvent, "reminder": Reminder,
         "inventory": InventoryItem, "shopping": ShoppingItem,
+        "habit": Habit,
     }
     model = models.get(module)
     if model is None:
@@ -341,8 +345,9 @@ async def _mutate_targeted_record(module: str, action: str, entities: dict,
 
     if action in {"mark_done", "complete", "mark_paid"}:
         if module == "bill":
-            row.is_paid = True
-            row.paid_at = datetime.utcnow()
+            # Delegate to full _process_bill handler so BillPayment + linked Expense are created.
+            entities.setdefault("id", row.id)
+            return await _process_bill(action, entities, user_id, db, skip_duplicate_check=True)
         elif hasattr(row, "status"):
             row.status = "completed"
             if hasattr(row, "completed_at"):
@@ -354,12 +359,33 @@ async def _mutate_targeted_record(module: str, action: str, entities: dict,
         "task": {"title": ("new_title", "title", "name"), "description": ("description",), "priority": ("priority",), "status": ("status",), "deadline": ("deadline", "due_date", "date")},
         "expense": {"amount": ("amount",), "category": ("category",), "description": ("description",), "date": ("spent_at", "date")},
         "bill": {"name": ("new_title", "name", "title"), "amount": ("amount",), "due_date": ("due_date", "date"), "frequency": ("frequency",), "is_paid": ("is_paid",)},
-        "medication": {"name": ("new_title", "name", "medicine_name"), "dosage": ("dosage",), "frequency": ("frequency",), "time": ("time",), "instructions": ("instructions",)},
+        "medication": {
+            "name": ("new_title", "new_name", "name", "medicine_name"),
+            "dosage": ("dosage",),
+            "strength": ("strength",),
+            "dosage_form": ("dosage_form", "form"),
+            "dose_quantity": ("dose_quantity", "quantity"),
+            "dose_unit": ("dose_unit", "unit"),
+            "route": ("route",),
+            "site": ("site",),
+            "frequency": ("frequency",),
+            "days": ("days",),
+            "time": ("time",),
+            "food_instruction": ("food_instruction",),
+            "food_timing": ("food_timing",),
+            "recurrence_rule": ("recurrence_rule",),
+            "specific_dates": ("specific_dates",),
+            "stock_quantity": ("stock_quantity",),
+            "stock_unit": ("stock_unit",),
+            "instructions": ("instructions", "notes"),
+            "is_active": ("is_active",),
+        },
         "calendar": {"title": ("new_title", "title", "name"), "date": ("date", "start_time"), "type": ("type", "event_type"), "notes": ("notes", "description")},
         "timeline": {"title": ("new_title", "title", "name"), "start_time": ("start_time", "date", "time"), "recurrence": ("recurrence",), "type": ("type",)},
         "reminder": {"title": ("new_title", "title", "name"), "time": ("time", "date", "start_time"), "status": ("status",)},
         "inventory": {"name": ("new_title", "name", "title"), "quantity": ("quantity",), "quantity_to_buy": ("quantity_to_buy",), "unit": ("unit",), "status": ("status",)},
         "shopping": {"title": ("new_title", "title", "name"), "status": ("status",), "deadline": ("deadline", "date")},
+        "habit": {"name": ("new_title", "new_name", "title", "name"), "description": ("description",), "frequency": ("frequency",), "target_days": ("target_days",), "color": ("color",), "icon": ("icon",)},
     }
     changed = []
     for field, candidates in aliases[module].items():
@@ -408,6 +434,7 @@ async def _mutate_targeted_record(module: str, action: str, entities: dict,
 def _cancel_record_reminders(module: str, record_id: str) -> None:
     try:
         from core.scheduler.task_scheduler import scheduler
+        scheduler.cancel_entity_jobs(module, record_id)
         prefixes = {module, f"{module}_event"}
         if module == "timeline":
             prefixes.update({"timeline_event", "routine"})
@@ -676,23 +703,31 @@ async def _process_task(action: str, entities: dict, user_id: str, db: AsyncSess
     date_str = entities.get("date") or entities.get("due_date")
     time_str = entities.get("time")
     
-    # Combine date and time to parse deadline (default 12:00 AM if no time specified)
+    # Combine date and time to parse deadline (default 6:00 AM if no time specified)
+    if not time_str:
+        time_str = "06:00"
+
     datetime_str = None
-    if date_str and time_str:
+    if date_str:
         datetime_str = f"{date_str} {time_str}"
-    elif date_str:
-        datetime_str = f"{date_str} 00:00:00"
-    elif time_str:
-        today_str = datetime.utcnow().strftime("%Y-%m-%d")
-        datetime_str = f"{today_str} {time_str}"
-        
+    else:
+        # Default to 6:00 AM: today if before 6 AM local time, else tomorrow
+        zone = ZoneInfo("Asia/Kolkata")
+        now_local = datetime.now(zone)
+        target_date = now_local.date()
+        if now_local.hour >= 6:
+            target_date += timedelta(days=1)
+        target_local = datetime.combine(target_date, datetime.min.time().replace(hour=6, minute=0), tzinfo=zone)
+        dt = target_local.astimezone(timezone.utc).replace(tzinfo=None)
+        datetime_str = dt.strftime("%Y-%m-%d %H:%M:%S")
+
     dt = _safe_parse_dt(datetime_str) if datetime_str else None
     if date_str and not dt:
         try:
             from app.intelligence.temporal_parser import normalize_date
             normalized_date = normalize_date(str(date_str))
             if normalized_date:
-                dt = _safe_parse_dt(f"{normalized_date} {time_str or '00:00'}")
+                dt = _safe_parse_dt(f"{normalized_date} {time_str}")
         except Exception:
             pass
 
@@ -724,6 +759,8 @@ async def _process_task(action: str, entities: dict, user_id: str, db: AsyncSess
         final_chan = explicit_chan or user_def_chan
         call_rem = final_chan in ("call", "both")
 
+        is_rec = bool(entities.get("is_recurring") or entities.get("recurring"))
+        rec_rule = entities.get("recurrence_rule") or entities.get("recurrence") or ("daily" if is_rec else None)
         task = Task(
             id=str(uuid.uuid4()),
             user_id=user_id,
@@ -731,12 +768,31 @@ async def _process_task(action: str, entities: dict, user_id: str, db: AsyncSess
             deadline=dt,
             priority=entities.get("priority", "medium"),
             status="pending",
+            is_recurring=is_rec,
+            recurrence_rule=rec_rule,
             reminders_enabled=True,
             call_reminders=call_rem,
             reminder_channel=final_chan,
             reminder_minutes=int(entities.get("reminder_minutes", 5)),
         )
         db.add(task)
+
+        # If recurring, also create a routine TimelineEvent so it is guaranteed to show on the timeline
+        if is_rec and dt:
+            te = TimelineEvent(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                title=task.title,
+                type="routine",
+                recurrence=rec_rule or "daily",
+                start_time=dt,
+                related_task_id=task.id,
+                reminders_enabled=task.reminders_enabled,
+                call_reminders=task.call_reminders,
+                reminder_channel=final_chan,
+                reminder_minutes=task.reminder_minutes,
+            )
+            db.add(te)
         
         if dt:
             from core.scheduler.task_scheduler import scheduler
@@ -915,7 +971,6 @@ async def _process_task(action: str, entities: dict, user_id: str, db: AsyncSess
         # can SEE the finished work on the day's timeline instead of it
         # silently vanishing.
         try:
-            from models.database import TimelineEvent
             done_evt = TimelineEvent(
                 id=str(uuid.uuid4()),
                 user_id=user_id,
@@ -944,30 +999,172 @@ async def _process_task(action: str, entities: dict, user_id: str, db: AsyncSess
 
     return {"status": "error", "message": "Unknown action"}
 
-# ─── Expenses & Budgets ─────────────────────────────────────────────────────
-async def _process_expense(action: str, entities: dict, user_id: str, db: AsyncSession) -> dict:
-    if "budget" in entities:
+# ─── Category and Date Helpers ──────────────────────────────────────────────
+
+def _resolve_expense_category(name_or_text: str) -> str:
+    if not name_or_text:
+        return "Other"
+    txt = name_or_text.strip().lower()
+    mapping = {
+        "Food and dining": ["lunch", "dinner", "breakfast", "meal", "food", "snacks", "snack", "coffee", "tea", "restaurant", "cafe", "pizza", "burger", "swiggy", "zomato", "eat", "biryani", "canteen"],
+        "Groceries": ["grocery", "groceries", "vegetable", "vegetables", "fruit", "fruits", "milk", "oil", "rice", "dal", "flour", "egg", "eggs", "bread", "supermarket", "provision", "provisions"],
+        "Transport": ["petrol", "fuel", "diesel", "auto", "cab", "taxi", "uber", "ola", "bus", "train", "metro", "flight", "transport", "travel", "fare", "ride", "parking", "toll"],
+        "Electricity": ["electricity", "power", "current", "kseb", "electric"],
+        "Water": ["water", "water authority", "water bill"],
+        "Internet": ["internet", "wifi", "broadband", "fiber", "jio fiber", "airtel xstream", "act fiber"],
+        "Mobile": ["mobile", "phone", "recharge", "phone bill", "jio", "airtel", "vi", "bsnl"],
+        "Housing": ["rent", "house rent", "room rent", "flat", "apartment", "maintenance fee", "housing"],
+        "Education": ["tuition", "school", "college", "course", "fees", "fee", "books", "stationery", "exam"],
+        "Healthcare": ["medicine", "pharmacy", "medical", "doctor", "clinic", "hospital", "tablet", "test", "checkup", "health"],
+        "Shopping": ["shopping", "clothes", "dress", "shirt", "pants", "shoes", "bag", "amazon", "flipkart", "bought"],
+        "Entertainment": ["movie", "cinema", "theatre", "netflix", "prime", "spotify", "hotstar", "game", "party", "concert", "outing"],
+        "Personal care": ["salon", "haircut", "spa", "cosmetics", "grooming", "barber"],
+        "Household": ["repair", "plumber", "electrician", "appliance", "cleaning", "furnishing"],
+        "Travel": ["hotel", "resort", "vacation", "trip", "flight ticket", "train ticket", "tour"],
+        "Insurance": ["insurance", "lic", "premium", "policy"],
+        "Loan": ["loan", "emi"],
+    }
+    for cat, kws in mapping.items():
+        for kw in kws:
+            if re.search(r"\b" + re.escape(kw) + r"\b", txt):
+                return cat
+    for cat in mapping.keys():
+        if cat.lower() in txt or txt in cat.lower():
+            return cat
+    return "Other"
+
+
+def _parse_expense_date(entities: dict, raw_user_text: str = "") -> datetime:
+    """Parse transaction date with support for 'today', 'yesterday', 'last week', etc."""
+    now = datetime.utcnow()
+    explicit_date = entities.get("date") or entities.get("spent_at") or entities.get("transaction_date")
+    if explicit_date:
+        if isinstance(explicit_date, datetime):
+            return explicit_date
+        parsed = _safe_parse_dt(str(explicit_date))
+        if parsed:
+            return parsed
+
+    text = f"{raw_user_text} {explicit_date or ''}".lower()
+    if re.search(r"\byesterday\b|\binnale\b", text):
+        return now - timedelta(days=1)
+    if re.search(r"\bday before yesterday\b", text):
+        return now - timedelta(days=2)
+    if re.search(r"\blast\s+week\b", text):
+        return now - timedelta(days=7)
+    
+    weekdays = {"monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3, "friday": 4, "saturday": 5, "sunday": 6}
+    m_day = re.search(r"\blast\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", text)
+    if m_day:
+        target_wd = weekdays[m_day.group(1)]
+        current_wd = now.weekday()
+        days_back = (current_wd - target_wd) % 7
+        if days_back == 0:
+            days_back = 7
+        return now - timedelta(days=days_back)
+        
+    return now
+
+
+# ─── Expenses ───────────────────────────────────────────────────────────────
+async def _process_expense(action: str, entities: dict, user_id: str, db: AsyncSession, raw_user_text: str = "") -> dict:
+    if "budget" in entities or entities.get("is_budget"):
         return await _process_budget(action, entities, user_id, db)
         
     amount = float(entities.get("amount", 0))
-    category = entities.get("category")
-    if str(category or "").strip().lower() in {"expense", "expenses", "spending", "total spending", "all expenses"}:
-        category = None
+    raw_cat = entities.get("category") or entities.get("description") or ""
+    category = _resolve_expense_category(str(raw_cat))
+    description = (entities.get("description") or entities.get("category") or category).strip()
     
     if action == "create":
         if amount <= 0:
             return {"status": "error", "message": "Please tell me the expense amount before I record it."}
-        category = category or "General"
+
+        spent_at = _parse_expense_date(entities, raw_user_text)
+        idempotency_key = entities.get("idempotency_key")
+        linked_bill_id = entities.get("linked_bill_id")
+        linked_payment_id = entities.get("linked_payment_id")
+        payment_method = entities.get("payment_method")
+
+        # Check duplicate resolution
+        resolution = await RecordResolver.resolve_expense(
+            db=db,
+            user_id=user_id,
+            amount=amount,
+            description=description,
+            category=category,
+            idempotency_key=idempotency_key,
+            linked_bill_id=linked_bill_id,
+            linked_payment_id=linked_payment_id,
+            date=spent_at,
+        )
+
+        if resolution.status == "duplicate" and resolution.existing_record:
+            existing = resolution.existing_record
+            return {
+                "status": "success",
+                "message": resolution.message or f"Expense of ₹{amount:,.0f} for {category} is already recorded.",
+                "data": {
+                    "id": existing.id,
+                    "amount": existing.amount,
+                    "category": existing.category,
+                    "description": existing.description,
+                    "date": existing.date.isoformat() if existing.date else None,
+                    "status": "already_exists",
+                }
+            }
+
         expense = Expense(
             id=str(uuid.uuid4()),
             user_id=user_id,
-            amount=amount,
+            amount=round(amount, 2),
+            currency="INR",
             category=category,
-            description=entities.get("description", ""),
-            date=datetime.utcnow()
+            description=description,
+            date=spent_at,
+            payment_method=payment_method,
+            linked_bill_id=linked_bill_id,
+            linked_payment_id=linked_payment_id,
+            idempotency_key=idempotency_key,
+            source="chat",
         )
         db.add(expense)
-        return {"status": "success", "message": f"Recorded expense of {amount} for {category}", "data": {"category": expense.category, "amount": expense.amount, "description": expense.description, "date": expense.date.isoformat()}}
+
+        # Check Daily Budget Limit
+        daily_alert = ""
+        now = datetime.utcnow()
+        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_str = now.strftime("%Y-%m-%d")
+        d_stmt = select(DailyBudget).where(
+            DailyBudget.user_id == user_id,
+            or_(DailyBudget.date == today_str, DailyBudget.date == "DEFAULT")
+        ).order_by(DailyBudget.date.desc())
+        daily_b = (await db.execute(d_stmt)).scalars().first()
+
+        if daily_b and daily_b.amount > 0:
+            # Sum today's expenses
+            todays_expenses_stmt = select(Expense).where(Expense.user_id == user_id, Expense.date >= today_start)
+            todays_expenses = (await db.execute(todays_expenses_stmt)).scalars().all()
+            today_spent = sum(e.amount for e in todays_expenses) + expense.amount
+            if today_spent > daily_b.amount:
+                daily_alert = f" ⚠️ [Warning: Today's spending has reached ₹{today_spent:,.0f}, exceeding your daily limit of ₹{daily_b.amount:,.0f}!]"
+            elif today_spent >= daily_b.amount * (daily_b.warning_threshold or 0.8):
+                daily_alert = f" ⚠️ [Alert: You have reached {int(today_spent/daily_b.amount*100)}% of today's spending limit (₹{today_spent:,.0f} / ₹{daily_b.amount:,.0f}).]"
+
+        date_label = "today" if spent_at.date() == now.date() else spent_at.strftime("%d %b")
+        return {
+            "status": "success",
+            "message": f"Recorded expense of ₹{amount:,.0f} for {category} ({date_label}).{daily_alert}",
+            "warning": daily_alert.strip() if daily_alert else None,
+            "data": {
+                "id": expense.id,
+                "category": expense.category,
+                "amount": expense.amount,
+                "description": expense.description,
+                "date": expense.date.isoformat(),
+                "warning": daily_alert.strip() if daily_alert else None,
+            }
+        }
         
     elif action == "update" or action == "delete":
         if action == "delete" and not entities:
@@ -976,72 +1173,332 @@ async def _process_expense(action: str, entities: dict, user_id: str, db: AsyncS
             return {"status": "success", "message": "Deleted all expenses."}
 
         stmt = select(Expense).where(Expense.user_id == user_id)
-        if category:
-            stmt = stmt.where(Expense.category.ilike(f"%{category}%"))
-        if action == "delete" and amount > 0:
+        if entities.get("id"):
+            stmt = stmt.where(Expense.id == entities["id"])
+        elif category and category != "Other":
+            stmt = stmt.where(or_(Expense.category.ilike(f"%{category}%"), Expense.description.ilike(f"%{category}%")))
+        if amount > 0:
             stmt = stmt.where(Expense.amount == amount)
+            
         stmt = stmt.order_by(Expense.date.desc())
         exp = (await db.execute(stmt)).scalars().first()
         if not exp:
             if action == "update":
                 return {"status": "error", "message": f"Could not find an expense for '{category or 'that item'}' to update."}
-            return {"status": "error", "message": f"Could not find recent expense for '{category}'."}
+            return {"status": "error", "message": f"Could not find matching expense for '{category}'."}
             
         if action == "delete":
+            deleted_cat = exp.category
+            deleted_amt = exp.amount
             await db.delete(exp)
-            return {"status": "success", "message": f"Deleted expense of {exp.amount} for {exp.category}"}
+            return {"status": "success", "message": f"Deleted expense of ₹{deleted_amt:,.0f} for {deleted_cat}."}
         else:
             changed = False
-            if amount > 0:
-                exp.amount = amount
+            new_amount = entities.get("new_amount") or entities.get("amount")
+            if new_amount and float(new_amount) > 0:
+                exp.amount = round(float(new_amount), 2)
                 changed = True
-            if "description" in entities: exp.description = entities["description"]
-            changed = changed or "description" in entities
+            if entities.get("new_category"):
+                exp.category = _resolve_expense_category(str(entities["new_category"]))
+                changed = True
+            elif entities.get("category") and entities.get("category") != exp.category:
+                exp.category = _resolve_expense_category(str(entities["category"]))
+                changed = True
+            if "description" in entities:
+                exp.description = str(entities["description"]).strip()
+                changed = True
+            if entities.get("date") or entities.get("spent_at"):
+                exp.date = _parse_expense_date(entities, raw_user_text)
+                changed = True
+
+            exp.updated_at = datetime.utcnow()
             if not changed:
                 return {"status": "error", "message": "I couldn't find an expense change to apply."}
-            return {"status": "success", "message": f"Updated expense for {exp.category} to {amount}", "data": {"category": exp.category, "amount": exp.amount, "description": exp.description}}
+            return {
+                "status": "success",
+                "message": f"Updated expense to ₹{exp.amount:,.0f} for {exp.category}.",
+                "data": {"id": exp.id, "category": exp.category, "amount": exp.amount, "description": exp.description, "date": exp.date.isoformat()}
+            }
             
     elif action == "read":
         stmt = select(Expense).where(Expense.user_id == user_id)
-        if category: stmt = stmt.where(Expense.category.ilike(f"%{category}%"))
+        now = datetime.utcnow()
+        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        month_str = now.strftime("%Y-%m")
+        month_start = today_start.replace(day=1)
+
+        time_frame = entities.get("time_frame") or entities.get("filter")
+        if time_frame == "today" or "today" in str(raw_user_text).lower():
+            stmt = stmt.where(Expense.date >= today_start)
+        elif time_frame == "yesterday" or "yesterday" in str(raw_user_text).lower():
+            yesterday_start = today_start - timedelta(days=1)
+            stmt = stmt.where(Expense.date >= yesterday_start, Expense.date < today_start)
+        elif time_frame == "month" or "this month" in str(raw_user_text).lower():
+            stmt = stmt.where(Expense.date >= month_start)
+        elif entities.get("month"):
+            target_month = str(entities["month"]).strip()
+            # Handle "October" -> YYYY-10
+            import calendar as _cal
+            month_names = {name.lower(): num for num, name in enumerate(_cal.month_name) if name}
+            if target_month.lower() in month_names:
+                m_num = month_names[target_month.lower()]
+                target_month = f"{now.year}-{m_num:02d}"
+            stmt = stmt.where(Expense.date.like(f"{target_month}%"))
+
+        if category and category != "Other":
+            stmt = stmt.where(or_(Expense.category.ilike(f"%{category}%"), Expense.description.ilike(f"%{category}%")))
+        if entities.get("min_amount"):
+            stmt = stmt.where(Expense.amount >= float(entities["min_amount"]))
+            
+        if entities.get("biggest") or "biggest" in str(raw_user_text).lower() or "largest" in str(raw_user_text).lower():
+            stmt = stmt.order_by(Expense.amount.desc()).limit(1)
+        else:
+            stmt = stmt.order_by(Expense.date.desc()).limit(50)
+
         exps = (await db.execute(stmt)).scalars().all()
-        if not exps: return {"status": "success", "data": [], "message": "No matching expenses."}
-        data = [{"category": e.category, "amount": e.amount, "description": e.description, "date": e.date.isoformat()} for e in exps]
-        return {"status": "success", "data": data, "message": f"Found {len(exps)} expenses."}
+        if not exps:
+            return {"status": "success", "data": [], "message": "No matching expenses found."}
+            
+        total_sum = round(sum(e.amount for e in exps), 2)
+        data = [{
+            "id": e.id,
+            "category": e.category,
+            "amount": e.amount,
+            "description": e.description,
+            "date": e.date.isoformat(),
+            "linked_bill_id": e.linked_bill_id,
+        } for e in exps]
+
+        if entities.get("biggest") or "biggest" in str(raw_user_text).lower():
+            top = exps[0]
+            return {
+                "status": "success",
+                "data": data,
+                "message": f"Your biggest expense this month is ₹{top.amount:,.0f} on {top.category} ({top.description}) on {top.date.strftime('%d %b')}.",
+            }
+
+        return {
+            "status": "success",
+            "data": data,
+            "message": f"Found {len(exps)} expense(s) totaling ₹{total_sum:,.0f}.",
+        }
 
     return {"status": "error", "message": "Unknown action"}
 
-async def _process_budget(action: str, entities: dict, user_id: str, db: AsyncSession) -> dict:
-    amount = float(entities.get("budget", 0))
-    category = entities.get("category", "General")
-    
-    stmt = select(MonthlyBudget).where(MonthlyBudget.user_id == user_id, MonthlyBudget.category.ilike(f"%{category}%"))
-    budget = (await db.execute(stmt)).scalars().first()
-    
-    if action == "delete":
-        if not budget: return {"status": "error", "message": f"No budget found for {category}"}
-        await db.delete(budget)
-        return {"status": "success", "message": f"Deleted budget for {category}"}
-        
-    if budget:
-        if amount > 0: budget.amount = amount
-        return {"status": "success", "message": f"Updated {category} budget to {budget.amount}", "data": {"category": budget.category, "amount": budget.amount}}
-    else:
-        budget = MonthlyBudget(
-            id=str(uuid.uuid4()),
-            user_id=user_id,
-            category=category,
-            amount=amount,
-            month=datetime.utcnow().strftime("%Y-%m")
-        )
-        db.add(budget)
-        return {"status": "success", "message": f"Set {category} budget to {amount}", "data": {"category": budget.category, "amount": budget.amount}}
 
-# ─── Bills ──────────────────────────────────────────────────────────────────
-async def _process_bill(action: str, entities: dict, user_id: str, db: AsyncSession, skip_duplicate_check: bool = False) -> dict:
-    name = entities.get("name", "")
-    _check_name = (name or str(entities.get("title") or "")).lower()
-    # Guard: Birthdays, anniversaries, meetings, appointments are NEVER bills!
+# ─── Budgets (Monthly & Daily) ──────────────────────────────────────────────
+async def _process_budget(action: str, entities: dict, user_id: str, db: AsyncSession) -> dict:
+    now = datetime.utcnow()
+    month_key = entities.get("month") or now.strftime("%Y-%m")
+    # Resolve month names like "November" -> "2026-11"
+    import calendar as _cal
+    month_names = {name.lower(): num for num, name in enumerate(_cal.month_name) if name}
+    if month_key.lower() in month_names:
+        m_num = month_names[month_key.lower()]
+        month_key = f"{now.year}-{m_num:02d}"
+
+    category = entities.get("category") or "All"
+    if category != "All":
+        category = _resolve_expense_category(category)
+        
+    budget_type = entities.get("budget_type") or ("daily" if ("daily" in str(entities) or "day" in str(entities) or "limit" in str(entities)) else "monthly")
+    amount = float(entities.get("budget") or entities.get("amount") or 0.0)
+    is_relative = bool(entities.get("is_relative") or entities.get("delta"))
+
+    if action in ("create", "update", "set"):
+        if budget_type == "daily":
+            target_date = entities.get("date") or "DEFAULT"
+            if target_date == "today":
+                target_date = now.strftime("%Y-%m-%d")
+            elif target_date == "tomorrow":
+                target_date = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+
+            stmt = select(DailyBudget).where(
+                DailyBudget.user_id == user_id,
+                DailyBudget.date == target_date,
+                DailyBudget.category == category
+            )
+            daily_b = (await db.execute(stmt)).scalars().first()
+            if is_relative and daily_b:
+                amount = daily_b.amount + amount
+
+            if daily_b:
+                daily_b.amount = round(amount, 2)
+                daily_b.updated_at = now
+                if entities.get("warning_threshold"):
+                    daily_b.warning_threshold = float(entities["warning_threshold"])
+                msg = f"Updated daily budget for {category} to ₹{amount:,.0f}."
+            else:
+                daily_b = DailyBudget(
+                    id=str(uuid.uuid4()),
+                    user_id=user_id,
+                    date=target_date,
+                    category=category,
+                    amount=round(amount, 2),
+                    warning_threshold=float(entities.get("warning_threshold", 0.8)),
+                )
+                db.add(daily_b)
+                msg = f"Set daily budget for {category} to ₹{amount:,.0f}."
+
+            return {
+                "status": "success",
+                "message": msg,
+                "data": {"category": daily_b.category, "amount": daily_b.amount, "type": "daily", "date": target_date}
+            }
+
+        else:
+            # Monthly budget
+            stmt = select(MonthlyBudget).where(
+                MonthlyBudget.user_id == user_id,
+                MonthlyBudget.month == month_key,
+                MonthlyBudget.category == category
+            )
+            monthly_b = (await db.execute(stmt)).scalars().first()
+            if is_relative and monthly_b:
+                amount = monthly_b.amount + amount
+
+            if monthly_b:
+                monthly_b.amount = round(amount, 2)
+                monthly_b.updated_at = now
+                msg = f"Updated monthly budget for {category} ({month_key}) to ₹{amount:,.0f}."
+            else:
+                monthly_b = MonthlyBudget(
+                    id=str(uuid.uuid4()),
+                    user_id=user_id,
+                    month=month_key,
+                    category=category,
+                    amount=round(amount, 2),
+                    warning_threshold=float(entities.get("warning_threshold", 0.8)),
+                )
+                db.add(monthly_b)
+                msg = f"Set monthly budget for {category} ({month_key}) to ₹{amount:,.0f}."
+
+            return {
+                "status": "success",
+                "message": msg,
+                "data": {"category": monthly_b.category, "amount": monthly_b.amount, "type": "monthly", "month": month_key}
+            }
+
+    elif action == "read":
+        # Query budget and compare against actual spending
+        if budget_type == "daily":
+            today_str = now.strftime("%Y-%m-%d")
+            stmt = select(DailyBudget).where(
+                DailyBudget.user_id == user_id,
+                or_(DailyBudget.date == today_str, DailyBudget.date == "DEFAULT")
+            ).order_by(DailyBudget.date.desc())
+            daily_b = (await db.execute(stmt)).scalars().first()
+
+            today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            exp_stmt = select(Expense).where(Expense.user_id == user_id, Expense.date >= today_start)
+            if category != "All":
+                exp_stmt = exp_stmt.where(Expense.category == category)
+            todays_expenses = (await db.execute(exp_stmt)).scalars().all()
+            today_spent = round(sum(e.amount for e in todays_expenses), 2)
+
+            if not daily_b:
+                # Derive from monthly budget if available
+                m_stmt = select(MonthlyBudget).where(MonthlyBudget.user_id == user_id, MonthlyBudget.month == month_key, MonthlyBudget.category == category)
+                m_b = (await db.execute(m_stmt)).scalars().first()
+                if m_b and m_b.amount > 0:
+                    _, days_in_m = _cal.monthrange(now.year, now.month)
+                    daily_limit = round(m_b.amount / days_in_m, 2)
+                else:
+                    return {
+                        "status": "success",
+                        "data": {"today_spent": today_spent},
+                        "message": f"You have spent ₹{today_spent:,.0f} today. No daily budget is currently set.",
+                    }
+            else:
+                daily_limit = daily_b.amount
+
+            remaining = round(daily_limit - today_spent, 2)
+            pct = round((today_spent / daily_limit) * 100, 1) if daily_limit > 0 else 0.0
+
+            if today_spent > daily_limit:
+                msg = f"⚠️ You have exceeded today's spending limit! Spent: ₹{today_spent:,.0f}, Limit: ₹{daily_limit:,.0f} (₹{today_spent - daily_limit:,.0f} over budget, {pct}% used)."
+            else:
+                msg = f"Your daily budget is ₹{daily_limit:,.0f}. You have spent ₹{today_spent:,.0f} today and have ₹{remaining:,.0f} remaining ({pct}% used)."
+
+            return {
+                "status": "success",
+                "data": {
+                    "daily_budget": daily_limit,
+                    "today_spent": today_spent,
+                    "remaining": remaining,
+                    "percentage_used": pct,
+                    "over_budget": today_spent > daily_limit,
+                },
+                "message": msg,
+            }
+
+        else:
+            # Query monthly budget vs actual spending
+            stmt = select(MonthlyBudget).where(
+                MonthlyBudget.user_id == user_id,
+                MonthlyBudget.month == month_key,
+                MonthlyBudget.category == category
+            )
+            monthly_b = (await db.execute(stmt)).scalars().first()
+
+            month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            exp_stmt = select(Expense).where(Expense.user_id == user_id, Expense.date >= month_start)
+            if category != "All":
+                exp_stmt = exp_stmt.where(Expense.category == category)
+            expenses = (await db.execute(exp_stmt)).scalars().all()
+            actual_spent = round(sum(e.amount for e in expenses), 2)
+
+            if not monthly_b:
+                return {
+                    "status": "success",
+                    "data": {"actual_spent": actual_spent, "month": month_key},
+                    "message": f"You have spent ₹{actual_spent:,.0f} in {month_key}. No monthly budget is set for {category}.",
+                }
+
+            remaining = round(monthly_b.amount - actual_spent, 2)
+            pct = round((actual_spent / monthly_b.amount) * 100, 1) if monthly_b.amount > 0 else 0.0
+
+            if actual_spent > monthly_b.amount:
+                msg = f"⚠️ You have exceeded your {month_key} monthly budget! Budget: ₹{monthly_b.amount:,.0f}, Spent: ₹{actual_spent:,.0f} (₹{actual_spent - monthly_b.amount:,.0f} over budget, {pct}% used)."
+            else:
+                msg = f"Your monthly budget for {month_key} is ₹{monthly_b.amount:,.0f}. You have spent ₹{actual_spent:,.0f} and have ₹{remaining:,.0f} remaining ({pct}% used)."
+
+            return {
+                "status": "success",
+                "data": {
+                    "budget": monthly_b.amount,
+                    "actual_spent": actual_spent,
+                    "remaining": remaining,
+                    "percentage_used": pct,
+                    "over_budget": actual_spent > monthly_b.amount,
+                },
+                "message": msg,
+            }
+
+    elif action == "delete":
+        if budget_type == "daily":
+            stmt = select(DailyBudget).where(DailyBudget.user_id == user_id, DailyBudget.category == category)
+            b = (await db.execute(stmt)).scalars().first()
+            if b:
+                await db.delete(b)
+                return {"status": "success", "message": f"Deleted daily budget for {category}."}
+        else:
+            stmt = select(MonthlyBudget).where(MonthlyBudget.user_id == user_id, MonthlyBudget.month == month_key, MonthlyBudget.category == category)
+            b = (await db.execute(stmt)).scalars().first()
+            if b:
+                await db.delete(b)
+                return {"status": "success", "message": f"Deleted monthly budget for {category} ({month_key})."}
+        return {"status": "error", "message": "No matching budget found."}
+
+    return {"status": "error", "message": "Unknown budget action"}
+
+
+# ─── Bills & Payments ───────────────────────────────────────────────────────
+async def _process_bill(action: str, entities: dict, user_id: str, db: AsyncSession, skip_duplicate_check: bool = False, raw_user_text: str = "") -> dict:
+    name = (entities.get("name") or str(entities.get("title") or "")).strip().title()
+    _check_name = name.lower()
+
+    # Guard: Birthdays, anniversaries, meetings, appointments are NEVER bills
     if any(k in _check_name for k in ("birthday", "anniversary", "wedding", "appointment", "meeting", "class", "exam", "party", "trip", "flight")):
         logger.warning(f"[BILL] Rerouting non-bill item '{name}' to calendar")
         cal_entities = dict(entities)
@@ -1049,78 +1506,116 @@ async def _process_bill(action: str, entities: dict, user_id: str, db: AsyncSess
         cal_entities["type"] = "birthday" if "birthday" in _check_name else "event"
         return await _process_calendar(action, cal_entities, user_id, db)
 
-    amount_val = entities.get("amount")
-    if not amount_val or float(amount_val) == 0:
-        amount_val = entities.get("quantity", 0)
+    amount_val = entities.get("amount") or entities.get("quantity") or 0.0
     try:
-        amount = float(amount_val)
-    except:
+        amount = round(float(amount_val), 2)
+    except Exception:
         amount = 0.0
-    
-    # "show my bills" / "what bills are due" — a QUERY, not a creation.
+
     if action == "read":
+        # Query bill payment history or bills list
+        if "history" in str(raw_user_text).lower() or entities.get("history"):
+            # Return payment history for this bill
+            stmt = select(Bill).where(Bill.user_id == user_id)
+            if name:
+                stmt = stmt.where(Bill.name.ilike(f"%{name}%"))
+            bills = (await db.execute(stmt)).scalars().all()
+            if not bills:
+                return {"status": "success", "data": [], "message": f"No bills found matching '{name}'."}
+
+            b_ids = [b.id for b in bills]
+            payments = (await db.execute(
+                select(BillPayment).where(BillPayment.bill_id.in_(b_ids)).order_by(BillPayment.payment_date.desc())
+            )).scalars().all()
+
+            if not payments:
+                return {"status": "success", "data": [], "message": f"No payment history recorded for '{bills[0].name}'."}
+
+            data = [{
+                "id": p.id,
+                "bill_name": bills[0].name,
+                "amount": p.amount,
+                "payment_date": p.payment_date.isoformat(),
+                "linked_expense_id": p.linked_expense_id,
+                "status": p.status,
+            } for p in payments]
+            total_paid = sum(p.amount for p in payments)
+            return {
+                "status": "success",
+                "data": data,
+                "message": f"Found {len(payments)} payment(s) for '{bills[0].name}' totaling ₹{total_paid:,.0f}."
+            }
+
         stmt = select(Bill).where(Bill.user_id == user_id)
+        now = datetime.utcnow()
+        due_filter = entities.get("due_filter") or entities.get("filter")
         
-        status_filter = str(entities.get("status") or "").lower()
-        if status_filter == "paid":
-            stmt = stmt.where(Bill.is_paid == True)
-        elif status_filter in ("unpaid", "pending", "due"):
+        if due_filter == "next_7_days" or "seven days" in str(raw_user_text).lower() or "this week" in str(raw_user_text).lower():
+            in_7_days = now + timedelta(days=7)
+            stmt = stmt.where(Bill.due_date >= now - timedelta(days=1), Bill.due_date <= in_7_days)
+        elif due_filter == "next_month" or "next month" in str(raw_user_text).lower():
+            import calendar as _cal
+            next_m = now.month + 1
+            next_y = now.year
+            if next_m > 12:
+                next_m = 1
+                next_y += 1
+            _, max_d = _cal.monthrange(next_y, next_m)
+            m_start = datetime(next_y, next_m, 1)
+            m_end = datetime(next_y, next_m, max_d, 23, 59, 59)
+            stmt = stmt.where(Bill.due_date >= m_start, Bill.due_date <= m_end)
+        elif entities.get("status") in ("pending", "unpaid") or "pending" in str(raw_user_text).lower() or "unpaid" in str(raw_user_text).lower():
             stmt = stmt.where(Bill.is_paid == False)
-        # If no explicit status, we can return both, or default to unpaid. 
-        # But if the user just asks "what are my bills", we probably want to see unpaid ones, 
-        # or all of them so the LLM can decide. Let's return all, ordered by due_date.
-        
+        elif entities.get("status") == "paid":
+            stmt = stmt.where(Bill.is_paid == True)
+
         if name:
             stmt = stmt.where(Bill.name.ilike(f"%{name}%"))
-        stmt = stmt.order_by(Bill.is_paid.asc(), Bill.due_date.asc().nulls_last()).limit(20)
+
+        stmt = stmt.order_by(Bill.is_paid.asc(), Bill.due_date.asc().nulls_last()).limit(25)
         bills = (await db.execute(stmt)).scalars().all()
-        
+
         if not bills:
             return {"status": "success", "data": [], "message": "You have no matching bills."}
-            
-        data = []
-        for b in bills:
-            data.append({
-                "name": b.name,
-                "amount": b.amount,
-                "due_date": b.due_date.isoformat() if b.due_date else None,
-                "is_paid": b.is_paid,
-                "is_recurring": b.is_recurring
-            })
-            
+
+        unpaid_bills = [b for b in bills if not b.is_paid]
+        total_owed = sum(getattr(b, "remaining_balance", b.amount) for b in unpaid_bills)
+
+        data = [{
+            "id": b.id,
+            "name": b.name,
+            "provider": b.provider,
+            "amount": b.amount,
+            "amount_paid": getattr(b, "amount_paid", 0.0),
+            "remaining_balance": getattr(b, "remaining_balance", b.amount),
+            "due_date": b.due_date.isoformat() if b.due_date else None,
+            "status": getattr(b, "status", "paid" if b.is_paid else "pending"),
+            "is_paid": b.is_paid,
+            "is_recurring": b.is_recurring,
+            "is_estimated": getattr(b, "is_estimated", False),
+        } for b in bills]
+
         return {
             "status": "success",
             "data": data,
-            "message": f"Found {len(bills)} bill(s).",
+            "message": f"Found {len(bills)} bill(s). Total outstanding balance: ₹{total_owed:,.0f}.",
         }
 
+    elif action == "create":
+        if not name.strip():
+            return {"status": "error", "message": "Please provide the bill name before I save it."}
 
-    if action == "create":
-        if not name.strip() or amount <= 0:
-            return {"status": "error", "message": "Please provide the bill name and amount before I save it."}
-        stmt = select(Bill).where(Bill.user_id == user_id, Bill.name.ilike(f"%{name}%"))
-        existing = (await db.execute(stmt)).scalars().first()
-        if existing and not skip_duplicate_check:
-            return {
-                "status": "pending_confirmation",
-                "message": f"I found an existing bill for '{existing.name}'. Do you want me to update it?"
-            }
-
-        # ── Parse due_date robustly ───────────────────────────────────────────
-        # Handles: ISO datetime, "25" (day of month), "September 25", "today"
+        is_estimated = (amount <= 0) or ("don't know" in str(raw_user_text).lower() or "not sure" in str(raw_user_text).lower())
+        
+        # Parse due date
         raw_due = entities.get("due_date") or entities.get("date") or ""
         bill_due = None
-
         if raw_due:
-            # Try standard ISO parse first
             bill_due = _safe_parse_dt(str(raw_due))
-
             if bill_due is None:
-                # Try temporal_parser (handles "25", "September 25", "Friday", etc.)
                 try:
                     from app.intelligence.temporal_parser import normalize_date
                     date_attrs = {}
-                    # If it's a plain number like "25" treat as day-of-month
                     if str(raw_due).strip().isdigit():
                         date_attrs = {"value": "DAY_OF_MONTH", "day": str(raw_due).strip()}
                     normalized = normalize_date(str(raw_due), date_attrs)
@@ -1130,308 +1625,379 @@ async def _process_bill(action: str, entities: dict, user_id: str, db: AsyncSess
                     logger.debug(f"[BILL] temporal_parser failed: {_tp_err}")
 
         if bill_due is None:
-            # Default: 25th of next month at 06:00 if no date provided
             now = datetime.utcnow()
             try:
                 bill_due = now.replace(day=25, hour=6, minute=0, second=0, microsecond=0)
                 if bill_due < now:
-                    if now.month == 12:
-                        bill_due = bill_due.replace(year=now.year + 1, month=1)
-                    else:
-                        bill_due = bill_due.replace(month=now.month + 1)
+                    bill_due = bill_due.replace(month=now.month + 1 if now.month < 12 else 1,
+                                                year=now.year if now.month < 12 else now.year + 1)
             except ValueError:
                 bill_due = now
 
-        # Map recurring entity from semantic pipeline
-        is_recurring_val = entities.get("recurring") or entities.get("is_recurring") or False
-        if isinstance(is_recurring_val, str):
-            is_recurring_val = is_recurring_val.lower() in ("true", "yes", "1", "monthly", "weekly")
-
-        u_obj = await db.get(User, user_id)
-        user_def_chan = getattr(u_obj, "default_reminder_channel", "both") or "both"
-        explicit_chan = entities.get("channel") or entities.get("reminder_channel")
-        if not explicit_chan and entities.get("call_reminders") is True:
-            explicit_chan = "call"
-        final_chan = explicit_chan or user_def_chan
-        call_rem = final_chan in ("call", "both")
+        is_recurring_val = bool(entities.get("recurring") or entities.get("is_recurring") or "every month" in str(raw_user_text).lower())
+        category = entities.get("category") or _resolve_expense_category(name)
+        provider = entities.get("provider") or entities.get("merchant")
+        billing_period = bill_due.strftime("%Y-%m") if bill_due else datetime.utcnow().strftime("%Y-%m")
+        advance_days = int(entities.get("advance_reminder_days") or 7)
 
         bill = Bill(
             id=str(uuid.uuid4()),
             user_id=user_id,
             name=name,
             amount=amount,
+            amount_paid=0.0,
+            remaining_balance=amount,
             due_date=bill_due,
+            billing_period=billing_period,
+            frequency=entities.get("frequency", "monthly"),
+            category=category,
+            provider=provider,
+            status="pending",
             is_paid=False,
-            is_recurring=bool(is_recurring_val),
+            is_recurring=is_recurring_val,
+            is_estimated=is_estimated,
+            advance_reminder_days=advance_days,
+            recurrence_rule=entities.get("recurrence_rule"),
             reminders_enabled=True,
-            call_reminders=call_rem,
-            reminder_channel=final_chan,
-            reminder_minutes=0 if (bill_due.hour == 6 and bill_due.minute == 0) else 5,
+            call_reminders=True,
+            reminder_channel=entities.get("reminder_channel", "both"),
+            reminder_minutes=5,
         )
         db.add(bill)
-        if getattr(bill, 'due_date', None):
-            rem_mins = bill.reminder_minutes
-            from core.scheduler.task_scheduler import scheduler
-            scheduler.schedule_unified_reminders(
-                module="bill",
-                item_id=bill.id,
-                title=bill.name,
-                trigger_time=bill.due_date,
-                user_id=user_id,
-                reminders_enabled=bill.reminders_enabled,
-                call_reminders=bill.call_reminders,
-                reminder_minutes=rem_mins,
-                reminder_channel=final_chan,
-            )
-        return {"status": "success", "message": f"Added bill '{name}' due {bill_due.strftime('%d %b %Y')}", "data": {"name": bill.name, "amount": bill.amount, "due_date": bill_due.isoformat()}}
-        
-    elif action == "mark_paid":
-        # ── Find the bill by name ──────────────────────────────────────────────
-        bill_id_direct = entities.get("id")
+
+        # Schedule multi-tier reminders
+        if bill.due_date:
+            try:
+                from core.scheduler.task_scheduler import scheduler
+                scheduler.schedule_bill_reminders(
+                    bill_id=bill.id,
+                    name=bill.name,
+                    amount=bill.amount,
+                    due_date=bill.due_date,
+                    user_id=user_id,
+                )
+            except Exception as _sch_err:
+                logger.debug(f"[BILL] Reminder scheduling failed: {_sch_err}")
+
+        amt_str = f"₹{amount:,.0f}" if amount > 0 else "(amount pending confirmation)"
+        return {
+            "status": "success",
+            "message": f"Added bill '{name}' for {amt_str}, due {bill_due.strftime('%d %b %Y')}.",
+            "data": {
+                "id": bill.id,
+                "name": bill.name,
+                "amount": bill.amount,
+                "due_date": bill_due.isoformat(),
+                "status": bill.status,
+            }
+        }
+
+    elif action in ("mark_paid", "pay"):
+        # 1. Locate matching bill
+        bill_id_direct = entities.get("id") or entities.get("bill_id")
         if bill_id_direct:
             stmt = select(Bill).where(Bill.id == bill_id_direct, Bill.user_id == user_id)
-        elif name:
-            stmt = select(Bill).where(Bill.user_id == user_id, Bill.name.ilike(f"%{name}%"), Bill.is_paid == False).order_by(Bill.due_date.asc().nulls_last())
+        elif name and name.lower() not in ("that", "it", "this", "the bill", "bill", "that bill"):
+            # Match unpaid or partially paid bill first
+            stmt = select(Bill).where(
+                Bill.user_id == user_id,
+                Bill.name.ilike(f"%{name}%"),
+                Bill.is_paid == False
+            ).order_by(Bill.due_date.asc().nulls_last())
         else:
-            return {"status": "error", "message": "Please tell me which bill you've paid."}
-        
+            # Contextual fallback: find the most recently created or updated unpaid bill for this user
+            stmt = select(Bill).where(
+                Bill.user_id == user_id,
+                Bill.is_paid == False
+            ).order_by(Bill.updated_at.desc(), Bill.created_at.desc())
+
         bill = (await db.execute(stmt)).scalars().first()
-        
+
+        now_dt = datetime.utcnow()
         if not bill:
-            # Guard against meal routines or non-bill names accidentally triggering bill creation
+            # Check if this name matches routine words
             _non_bill_names = ("lunch", "dinner", "breakfast", "coffee", "tea", "sleep", "gym", "walk")
             if any(nb in (name or "").lower() for nb in _non_bill_names):
-                logger.warning(f"[BILL] mark_paid rejected for non-bill item: '{name}'")
-                return {"status": "error", "message": f"'{name}' is a routine, not a bill."}
+                return {"status": "error", "message": f"'{name}' is a daily routine, not a bill."}
 
-            # Bill doesn't exist yet — create it as paid (user is reporting a payment)
-            logger.info(f"[BILL] mark_paid: no existing bill found for '{name}', creating as paid record")
-            # Allow zero-amount: user may just say "I paid the electricity bill" without the amount
-            now_dt = datetime.utcnow()
+            # Create bill directly as paid
+            payment_amount = amount if amount > 0 else 0.0
             bill = Bill(
                 id=str(uuid.uuid4()),
                 user_id=user_id,
-                name=name or "Unknown Bill",
-                amount=amount if amount > 0 else 0.0,
+                name=name or "Bill",
+                amount=payment_amount,
+                amount_paid=payment_amount,
+                remaining_balance=0.0,
                 due_date=now_dt,
+                billing_period=now_dt.strftime("%Y-%m"),
                 is_paid=True,
+                status="paid",
                 paid_at=now_dt,
                 is_recurring=bool(entities.get("recurring") or entities.get("is_recurring") or False),
             )
             db.add(bill)
         else:
-            # Update the amount if the user specified one
-            if amount > 0:
-                bill.amount = amount
-            if not bill.is_paid:
-                bill.is_paid = True
-                bill.paid_at = datetime.utcnow()
+            # Determine payment amount
+            payment_amount = amount if amount > 0 else getattr(bill, "remaining_balance", bill.amount)
+            if payment_amount <= 0:
+                payment_amount = bill.amount
+
+        # 2. Record BillPayment
+        payment = BillPayment(
+            id=str(uuid.uuid4()),
+            bill_id=bill.id,
+            user_id=user_id,
+            amount=round(payment_amount, 2),
+            payment_date=now_dt,
+            payment_method=entities.get("payment_method"),
+            payment_reference=entities.get("reference"),
+            notes=entities.get("notes"),
+            status="confirmed",
+        )
+        db.add(payment)
+
+        # 3. Create ONE Linked Expense
+        expense_cat = _resolve_expense_category(bill.category or bill.name)
+        expense = Expense(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            amount=round(payment_amount, 2),
+            currency="INR",
+            category=expense_cat,
+            description=f"Bill payment: {bill.name}",
+            date=now_dt,
+            merchant=getattr(bill, "provider", None) or bill.name,
+            payment_method=entities.get("payment_method"),
+            source="bill_payment",
+            linked_bill_id=bill.id,
+            linked_payment_id=payment.id,
+            idempotency_key=f"bill_pay_{bill.id}_{payment.id}",
+        )
+        db.add(expense)
+        payment.linked_expense_id = expense.id
+
+        # 4. Update Bill Balances
+        new_paid = round(getattr(bill, "amount_paid", 0.0) + payment_amount, 2)
+        new_rem = round(max(0.0, bill.amount - new_paid), 2)
+        bill.amount_paid = new_paid
+        bill.remaining_balance = new_rem
         
-        paid_amount = bill.amount
-        paid_name = bill.name
-        
-        # ── Auto-create an Expense entry ──────────────────────────────────────
-        try:
-            from models.database import Expense
-            # Bill category → expense category mapping
-            _bill_cat_map = {
-                "electricity": "Utilities", "electric": "Utilities",
-                "water": "Utilities", "gas": "Utilities", "internet": "Utilities",
-                "wifi": "Utilities", "broadband": "Utilities",
-                "phone": "Utilities", "mobile": "Utilities", "recharge": "Utilities",
-                "rent": "Housing", "house": "Housing",
-                "insurance": "Insurance",
-                "emi": "Loan", "loan": "Loan",
-                "school": "Education", "college": "Education", "fees": "Education",
-                "tv": "Entertainment", "streaming": "Entertainment",
-            }
-            bill_name_lower = paid_name.lower()
-            expense_category = next(
-                (v for k, v in _bill_cat_map.items() if k in bill_name_lower),
-                "Bills"
-            )
-            
-            expense = Expense(
-                id=str(uuid.uuid4()),
-                user_id=user_id,
-                amount=paid_amount,
-                currency="INR",
-                category=expense_category,
-                description=f"Bill payment: {paid_name}",
-                date=datetime.utcnow(),
-                merchant=getattr(bill, "provider", None) or paid_name,
-                payment_method=None,
-                source="chat",
-            )
-            db.add(expense)
-            logger.info(f"[BILL] Auto-created expense entry for '{paid_name}' Rs. {paid_amount}")
-        except Exception as _exp_err:
-            logger.warning(f"[BILL] Could not auto-create expense: {_exp_err}")
-        
-        # ── Auto-generate next recurring bill ─────────────────────────────────
-        next_due_msg = ""
-        if bill.is_recurring and bill.due_date:
-            next_due = bill.due_date
-            if next_due.month == 12:
-                next_due = next_due.replace(year=next_due.year + 1, month=1)
-            else:
-                import calendar as _cal
-                _, last_day = _cal.monthrange(next_due.year, next_due.month + 1)
-                next_due = next_due.replace(month=next_due.month + 1, day=min(next_due.day, last_day))
-            
-            new_bill = Bill(
-                id=str(uuid.uuid4()),
-                user_id=user_id,
-                name=bill.name,
-                amount=bill.amount,
-                due_date=next_due,
-                is_paid=False,
-                is_recurring=True,
-            )
-            db.add(new_bill)
-            
+        if new_rem <= 0:
+            bill.is_paid = True
+            bill.status = "paid"
+            bill.paid_at = now_dt
+            # Cancel upcoming reminders for this bill
             try:
                 from core.scheduler.task_scheduler import scheduler
-                rem_mins = 0 if (next_due.hour == 6 and next_due.minute == 0) else 5
-                scheduler.schedule_unified_reminders(
-                    module="bill",
-                    item_id=new_bill.id,
-                    title=new_bill.name,
-                    trigger_time=next_due,
-                    user_id=user_id,
-                    reminder_minutes=rem_mins,
-                )
-            except Exception as _sch_err:
-                logger.warning(f"[BILL] Could not schedule next recurring reminder: {_sch_err}")
-            
-            next_due_msg = f" Next payment due on {next_due.strftime('%d %B %Y')}."
-        
-        # ── Broadcast so the Bills & Expenses pages refresh immediately ─────────
+                scheduler.cancel_entity_jobs("bill", bill.id)
+            except Exception:
+                pass
+            status_msg = f"Bill '{bill.name}' is now fully paid! Linked expense of ₹{payment_amount:,.0f} created."
+        else:
+            bill.is_paid = False
+            bill.status = "partially_paid"
+            status_msg = f"Recorded partial payment of ₹{payment_amount:,.0f} for '{bill.name}'. Remaining balance: ₹{new_rem:,.0f}. Linked expense of ₹{payment_amount:,.0f} created."
+
+        # 5. Broadcast to both pages
         try:
-            from api.websocket import manager as _ws_manager
-            import asyncio as _aio
-            _aio.ensure_future(_ws_manager.broadcast(
-                {"type": "extraction_complete", "intent": "bill",
-                 "items": [{"category": "bill", "title": paid_name}]},
-                target_user_id=user_id,
-            ))
-            _aio.ensure_future(_ws_manager.broadcast(
-                {"type": "extraction_complete", "intent": "expense",
-                 "items": [{"category": "expense", "title": paid_name}]},
-                target_user_id=user_id,
-            ))
+            from api.websocket import broadcast_domain_change
+            await broadcast_domain_change(user_id, "bill", "updated", bill.id, bill.name)
+            await broadcast_domain_change(user_id, "expense", "created", expense.id, expense.description)
         except Exception as _ws_err:
             logger.debug(f"[BILL] WS broadcast skipped: {_ws_err}")
 
-        amount_str = f"Rs. {paid_amount:,.0f}" if paid_amount > 0 else "(amount not recorded)"
         return {
             "status": "success",
-            "message": f"Marked '{paid_name}' as paid {amount_str} and added to expenses.{next_due_msg}",
-            "data": {"name": paid_name, "amount": paid_amount, "is_paid": True},
+            "message": status_msg,
+            "data": {
+                "id": bill.id,
+                "name": bill.name,
+                "amount": bill.amount,
+                "amount_paid": bill.amount_paid,
+                "remaining_balance": bill.remaining_balance,
+                "status": bill.status,
+                "linked_expense_id": expense.id,
+            }
         }
 
-    elif action == "update" or action == "delete":
-        if action == "delete" and not entities:
-            from sqlalchemy import delete
-            await db.execute(delete(Bill).where(Bill.user_id == user_id))
-            return {"status": "success", "message": "Deleted all bills."}
-
-        stmt = select(Bill).where(Bill.user_id == user_id, Bill.name.ilike(f"%{name}%")).order_by(Bill.created_at.desc())
+    elif action == "update":
+        stmt = select(Bill).where(Bill.user_id == user_id)
+        if entities.get("id"):
+            stmt = stmt.where(Bill.id == entities["id"])
+        elif name:
+            stmt = stmt.where(Bill.name.ilike(f"%{name}%"))
+        stmt = stmt.order_by(Bill.created_at.desc())
         bill = (await db.execute(stmt)).scalars().first()
         if not bill:
-            if action == "update":
-                return {"status": "error", "message": f"Could not find a bill named '{name}' to update."}
-            return {"status": "error", "message": f"Could not find a bill named '{name}'."}
-            
-        if action == "delete":
-            await db.delete(bill)
-            return {"status": "success", "message": f"Deleted bill '{bill.name}'"}
-        else:
-            if amount > 0: 
-                bill.amount = amount
-                # Try to update associated expense if it exists
-                try:
-                    from models.database import Expense
-                    stmt_exp = select(Expense).where(Expense.user_id == user_id, Expense.description.ilike(f"Bill payment: %{bill.name}%")).order_by(Expense.date.desc())
-                    expense = (await db.execute(stmt_exp)).scalars().first()
-                    if expense:
-                        expense.amount = amount
-                except Exception as _e:
-                    logger.warning(f"Could not update associated expense: {_e}")
-            # Handle due date updates
-            raw_due = entities.get("due_date") or entities.get("date") or ""
-            if raw_due:
-                bill_due = _safe_parse_dt(str(raw_due))
-                if bill_due is None:
-                    try:
-                        from app.intelligence.temporal_parser import normalize_date
-                        date_attrs = {}
-                        if str(raw_due).strip().isdigit():
-                            date_attrs = {"value": "DAY_OF_MONTH", "day": str(raw_due).strip()}
-                        normalized = normalize_date(str(raw_due), date_attrs)
-                        if normalized:
-                            bill_due = _safe_parse_dt(normalized + "T06:00:00")
-                    except Exception:
-                        pass
-                if bill_due:
-                    bill.due_date = bill_due
-                    from core.scheduler.task_scheduler import scheduler
-                    rem_mins = 0 if (bill_due.hour == 6 and bill_due.minute == 0) else 5
-                    scheduler.schedule_unified_reminders(
-                        module="bill",
-                        item_id=bill.id,
-                        title=bill.name,
-                        trigger_time=bill_due,
-                        user_id=user_id,
-                        reminder_minutes=rem_mins
-                    )
+            return {"status": "error", "message": f"Could not find a bill named '{name}' to update."}
 
-            if not any(key in entities for key in ("amount", "due_date", "date", "status")):
-                return {"status": "error", "message": "I couldn't find a bill change to apply."}
-            msg = f"Updated bill '{bill.name}'"
-            if "status" in entities:
-                is_paid_val = str(entities["status"]).lower() == "paid"
-                if is_paid_val and not bill.is_paid:
-                    bill.is_paid = True
-                    msg = f"Marked '{bill.name}' as paid."
-                    if bill.is_recurring and bill.due_date:
-                        # Calculate next month's due date
-                        next_due = bill.due_date
-                        if next_due.month == 12:
-                            next_due = next_due.replace(year=next_due.year + 1, month=1)
-                        else:
-                            # Handle month lengths (e.g., Jan 31 -> Feb 28)
-                            import calendar
-                            _, last_day = calendar.monthrange(next_due.year, next_due.month + 1)
-                            new_day = min(next_due.day, last_day)
-                            next_due = next_due.replace(month=next_due.month + 1, day=new_day)
-                        
-                        new_bill = Bill(
-                            id=str(uuid.uuid4()),
-                            user_id=user_id,
-                            name=bill.name,
-                            amount=bill.amount,
-                            due_date=next_due,
-                            is_paid=False,
-                            is_recurring=True
-                        )
-                        db.add(new_bill)
-                        from core.scheduler.task_scheduler import scheduler
-                        rem_mins = 0 if (next_due.hour == 6 and next_due.minute == 0) else 5
-                        scheduler.schedule_unified_reminders(
-                            module="bill",
-                            item_id=new_bill.id,
-                            title=new_bill.name,
-                            trigger_time=next_due,
-                            user_id=user_id,
-                            reminder_minutes=rem_mins
-                        )
-                        msg += f" The next bill is scheduled for {next_due.strftime('%B %d, %Y')}."
-                elif not is_paid_val:
-                    bill.is_paid = False
-            return {"status": "success", "message": msg}
-            
+        # Corrections & updates
+        if "status" in entities:
+            new_st = str(entities["status"]).lower()
+            if new_st in ("unpaid", "pending"):
+                bill.is_paid = False
+                bill.status = "pending"
+            elif new_st == "paid":
+                bill.is_paid = True
+                bill.status = "paid"
+            elif new_st == "cancelled":
+                bill.status = "cancelled"
+                bill.is_recurring = False
+
+        if "adjustment" in entities:
+            adj = float(entities["adjustment"])
+            bill.amount = round(bill.amount + adj, 2)
+            bill.remaining_balance = round(max(0.0, bill.amount - getattr(bill, "amount_paid", 0.0)), 2)
+
+        if amount > 0:
+            bill.amount = amount
+            bill.remaining_balance = round(max(0.0, bill.amount - getattr(bill, "amount_paid", 0.0)), 2)
+
+        if "due_date" in entities:
+            parsed_due = _safe_parse_dt(str(entities["due_date"]))
+            if parsed_due:
+                bill.due_date = parsed_due
+
+        if "advance_reminder_days" in entities:
+            bill.advance_reminder_days = int(entities["advance_reminder_days"])
+
+        bill.updated_at = datetime.utcnow()
+        return {
+            "status": "success",
+            "message": f"Updated bill '{bill.name}' (Status: {bill.status}, Remaining: ₹{bill.remaining_balance:,.0f}).",
+            "data": {"id": bill.id, "name": bill.name, "amount": bill.amount, "status": bill.status}
+        }
+
+    elif action == "delete":
+        stmt = select(Bill).where(Bill.user_id == user_id)
+        if entities.get("id"):
+            stmt = stmt.where(Bill.id == entities["id"])
+        elif name:
+            stmt = stmt.where(Bill.name.ilike(f"%{name}%"))
+        bill = (await db.execute(stmt)).scalars().first()
+        if not bill:
+            return {"status": "error", "message": f"Could not find bill '{name}' to delete."}
+
+        deleted_name = bill.name
+        # Cancel reminders
+        try:
+            from core.scheduler.task_scheduler import scheduler
+            scheduler.cancel_entity_jobs("bill", bill.id)
+        except Exception:
+            pass
+        await db.delete(bill)
+        return {"status": "success", "message": f"Deleted bill '{deleted_name}'."}
+
     return {"status": "error", "message": "Unknown action"}
+
+
+# ─── Advance 7-Day Recurring Bill Generator ─────────────────────────────────
+async def generate_upcoming_recurring_bills(db: AsyncSession, user_id: str | None = None) -> list[Bill]:
+    """
+    Idempotent 7-day advance generator for recurring bills.
+    Finds active recurring bills and generates the upcoming billing period bill
+    7 days before its due date if it doesn't already exist.
+    Safely handles month ends (28/29/30/31), leap years, and annual bills.
+    """
+    import calendar as _cal
+    now = datetime.utcnow()
+    query = select(Bill).where(Bill.is_recurring == True, Bill.status != "cancelled")
+    if user_id:
+        query = query.where(Bill.user_id == user_id)
+    bills = (await db.execute(query)).scalars().all()
+    created = []
+
+    for b in bills:
+        if not b.due_date:
+            continue
+        lead_days = getattr(b, "advance_reminder_days", 7) or 7
+        cur_due = b.due_date
+        freq = (b.frequency or "monthly").lower()
+
+        if freq == "monthly":
+            year = cur_due.year
+            month = cur_due.month + 1
+            if month > 12:
+                year += 1
+                month = 1
+            _, max_days = _cal.monthrange(year, month)
+            day = min(cur_due.day, max_days)
+            next_due = cur_due.replace(year=year, month=month, day=day)
+            next_period = f"{year}-{month:02d}"
+        elif freq == "yearly":
+            year = cur_due.year + 1
+            month = cur_due.month
+            _, max_days = _cal.monthrange(year, month)
+            day = min(cur_due.day, max_days)
+            next_due = cur_due.replace(year=year, month=month, day=day)
+            next_period = f"{year}"
+        else:
+            continue
+
+        advance_window_start = next_due - timedelta(days=lead_days)
+        if now >= advance_window_start:
+            # Check if bill for this period already exists for this user and bill name
+            existing = (await db.execute(
+                select(Bill).where(
+                    Bill.user_id == b.user_id,
+                    Bill.name == b.name,
+                    Bill.billing_period == next_period
+                )
+            )).scalars().first()
+
+            if not existing:
+                new_bill = Bill(
+                    id=str(uuid.uuid4()),
+                    user_id=b.user_id,
+                    name=b.name,
+                    amount=b.amount,
+                    amount_paid=0.0,
+                    remaining_balance=b.amount,
+                    due_date=next_due,
+                    billing_period=next_period,
+                    frequency=b.frequency,
+                    category=b.category,
+                    provider=b.provider,
+                    status="pending",
+                    is_paid=False,
+                    is_recurring=True,
+                    is_estimated=getattr(b, "is_estimated", False),
+                    advance_reminder_days=lead_days,
+                    recurrence_rule=b.recurrence_rule,
+                    last_generated_period=next_period,
+                    reminders_enabled=b.reminders_enabled,
+                    call_reminders=b.call_reminders,
+                    reminder_channel=b.reminder_channel,
+                    reminder_minutes=b.reminder_minutes,
+                )
+                db.add(new_bill)
+                created.append(new_bill)
+                b.last_generated_period = next_period
+
+                try:
+                    from core.scheduler.task_scheduler import scheduler
+                    scheduler.schedule_bill_reminders(
+                        bill_id=new_bill.id,
+                        name=new_bill.name,
+                        amount=new_bill.amount,
+                        due_date=next_due,
+                        user_id=new_bill.user_id,
+                    )
+                except Exception as _sch_err:
+                    logger.debug(f"[BILL] reminder schedule skipped: {_sch_err}")
+
+    if created:
+        await db.commit()
+        for nb in created:
+            try:
+                from api.websocket import broadcast_domain_change
+                await broadcast_domain_change(nb.user_id, "bill", "created", nb.id, nb.name)
+            except Exception:
+                pass
+        logger.info(f"💳 Generated {len(created)} upcoming recurring bill(s) in 7-day advance window")
+
+    return created
 
 # ─── Placeholders for other modules ─────────────────────────────────────────
 async def _process_reminder(action: str, entities: dict, user_id: str, db: AsyncSession) -> dict:
@@ -1481,9 +2047,9 @@ async def _process_reminder(action: str, entities: dict, user_id: str, db: Async
 
         try:
             from app.intelligence.temporal_parser import normalize_time
-            normalized_time = normalize_time(str(time_str))
+            normalized_time = normalize_time(str(time_str)) if time_str else "06:00"
             if not normalized_time:
-                return {"status": "error", "message": "Please specify a valid reminder time."}
+                normalized_time = "06:00"
             hour, minute = map(int, normalized_time.split(":"))
             zone = ZoneInfo("Asia/Kolkata")
             if date_str:
@@ -1647,52 +2213,67 @@ def _dose_label(name: str, dose_time: str) -> str:
 
 
 async def _process_medication(action: str, entities: dict, user_id: str, db: AsyncSession) -> dict:
-    from models.database import Medication
+    from models.database import Medication, MedicationLog, User
+    from app.intelligence.medication_schedule import (
+        is_medication_due_on,
+        get_next_medication_occurrence,
+        get_all_dose_times,
+        parse_schedule_metadata,
+        extract_medication_name,
+    )
+
     name = entities.get("medicine_name", entities.get("name", ""))
-    
+
+    def _core_med_key(val: str) -> str:
+        s = re.sub(r"^(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|half|oru|randu)\s+", "", str(val or "").strip(), flags=re.IGNORECASE)
+        s = re.sub(r"\b(tablets?|pills?|capsules?|drops?|syrups?|injections?|gulika)\b", "", s, flags=re.IGNORECASE)
+        return s.strip(" ,.-").lower()
+
     if action == "create":
-        # Sanitize and default the time field — prevents int("") crash
+        clean_name = str(name or "").strip()
+        # 1. Validate medication name — do not invent or store bare generic words
+        if not clean_name:
+            return {
+                "status": "error",
+                "message": "Please specify the name of the medication you would like me to schedule."
+            }
+
+        # 2. Sanitize and default the time field
         raw_time = (entities.get("time") or entities.get("normalized_time") or "").strip()
-        # Try temporal_parser normalization
-        if raw_time and ":" not in raw_time:
-            try:
-                from app.intelligence.temporal_parser import normalize_time
-                raw_time = normalize_time(raw_time) or "08:00"
-            except Exception:
-                raw_time = "08:00"
-        med_time = raw_time if raw_time and ":" in raw_time else "08:00"
-
-        # ── Dose schedule ("twice a day" -> 08:00 + 20:00) ────────────────────
-        try:
-            from app.intelligence.temporal_parser import parse_dose_times
-        except Exception:
-            parse_dose_times = None
-        _dose_source = " ".join(filter(None, [
-            str(entities.get("name") or entities.get("medicine_name") or ""),
-            str(entities.get("dosage") or ""),
-            str(entities.get("frequency") or ""),
-            str(entities.get("time") or ""),
-            str(entities.get("instructions") or ""),
-        ]))
-        dose_times = parse_dose_times(_dose_source) if parse_dose_times else []
-        
-        if dose_times:
-            # If parse_dose_times found explicit slots (e.g. from "at 9 PM" or "twice a day"),
-            # trust it completely instead of merging a potentially fallback raw_time.
-            med_time = dose_times[0]
+        entity_times = entities.get("times")
+        if entity_times and isinstance(entity_times, list) and len(entity_times) > 0:
+            dose_times = entity_times
+            med_time = entity_times[0]
         else:
-            # Otherwise, use whatever we got from the 'time' entity (or default to 08:00).
-            dose_times = [med_time]
+            if raw_time and ":" not in raw_time:
+                try:
+                    from app.intelligence.temporal_parser import normalize_time
+                    raw_time = normalize_time(raw_time) or "08:00"
+                except Exception:
+                    raw_time = "08:00"
+            med_time = raw_time if raw_time and ":" in raw_time else "08:00"
 
-        name = (entities.get("name") or entities.get("medicine_name") or "").strip()
+            # ── Multi-dose schedule support ("twice a day" -> 08:00 + 20:00) ─────
+            try:
+                from app.intelligence.temporal_parser import parse_dose_times
+            except Exception:
+                parse_dose_times = None
+            _dose_source = " ".join(filter(None, [
+                str(clean_name),
+                str(entities.get("dosage") or ""),
+                str(entities.get("frequency") or ""),
+                str(entities.get("time") or ""),
+                str(entities.get("instructions") or ""),
+            ]))
+            parsed_doses = parse_dose_times(_dose_source) if parse_dose_times else []
+            if parsed_doses:
+                dose_times = parsed_doses
+                med_time = parsed_doses[0]
+            else:
+                dose_times = [med_time]
 
         # ── Smart Medication Deduplication & In-Place Update ─────────────────
-        def _core_med_key(val: str) -> str:
-            s = re.sub(r"^(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|half)\s+", "", str(val or "").strip(), flags=re.IGNORECASE)
-            s = re.sub(r"\b(tablets?|pills?|capsules?|drops?|syrups?|injections?)\b", "", s, flags=re.IGNORECASE)
-            return s.strip(" ,.-").lower()
-
-        core_name = _core_med_key(name)
+        core_name = _core_med_key(clean_name)
         existing = None
         if core_name:
             stmt_all = select(Medication).where(Medication.user_id == user_id).order_by(Medication.created_at.desc())
@@ -1703,50 +2284,81 @@ async def _process_medication(action: str, entities: dict, user_id: str, db: Asy
                     break
 
         if existing:
-            # Update existing medication row instead of creating duplicate!
             changed_fields: list[str] = []
+            explicit_fields = set(entities.get("explicit") or entities.get("_explicit") or [])
+
             new_dosage = entities.get("dosage")
-            if new_dosage and str(new_dosage).strip() != str(existing.dosage or "").strip():
+            if (not explicit_fields or "dosage" in explicit_fields) and new_dosage and str(new_dosage).strip() != str(existing.dosage or "").strip():
                 existing.dosage = str(new_dosage)
                 changed_fields.append(f"dosage -> {new_dosage}")
-            if med_time and med_time != existing.time:
+            if (not explicit_fields or "time" in explicit_fields) and med_time and med_time != existing.time:
                 existing.time = med_time
                 changed_fields.append(f"time -> {med_time}")
-            if entities.get("frequency") and entities.get("frequency") != existing.frequency:
+            if (not explicit_fields or "frequency" in explicit_fields) and entities.get("frequency") and entities.get("frequency") != existing.frequency:
                 existing.frequency = entities["frequency"]
                 changed_fields.append(f"frequency -> {entities['frequency']}")
+            if (not explicit_fields or "days" in explicit_fields) and entities.get("days") and entities.get("days") != existing.days:
+                existing.days = entities["days"]
+                changed_fields.append(f"days -> {entities['days']}")
+            if (not explicit_fields or "strength" in explicit_fields) and entities.get("strength") and entities.get("strength") != existing.strength:
+                existing.strength = entities["strength"]
+            if (not explicit_fields or "dosage_form" in explicit_fields) and entities.get("dosage_form") and entities.get("dosage_form") != existing.dosage_form:
+                existing.dosage_form = entities["dosage_form"]
+            if (not explicit_fields or "dosage" in explicit_fields) and entities.get("dose_quantity") and entities.get("dose_quantity") != existing.dose_quantity:
+                existing.dose_quantity = str(entities["dose_quantity"])
+            if (not explicit_fields or "dosage" in explicit_fields) and entities.get("dose_unit") and entities.get("dose_unit") != existing.dose_unit:
+                existing.dose_unit = entities["dose_unit"]
+            if (not explicit_fields or "route" in explicit_fields) and entities.get("route") and entities.get("route") != existing.route:
+                existing.route = entities["route"]
+            if entities.get("site") and entities.get("site") != existing.site:
+                existing.site = entities["site"]
+            if (not explicit_fields or "food_instruction" in explicit_fields) and entities.get("food_instruction") and entities.get("food_instruction") != existing.food_instruction:
+                existing.food_instruction = entities["food_instruction"]
+            if (not explicit_fields or "food_instruction" in explicit_fields) and entities.get("food_timing") and entities.get("food_timing") != existing.food_timing:
+                existing.food_timing = entities["food_timing"]
+            if (not explicit_fields or "frequency" in explicit_fields) and entities.get("recurrence_rule") and entities.get("recurrence_rule") != existing.recurrence_rule:
+                existing.recurrence_rule = entities["recurrence_rule"]
+            if entities.get("stock_quantity") is not None:
+                existing.stock_quantity = float(entities["stock_quantity"])
 
-            # Reschedule reminder if time changed
+            # Reschedule reminder for all dose occurrences
             try:
-                hour, minute = map(int, existing.time.split(':'))
-                now = datetime.utcnow()
-                trigger_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                if trigger_time < now:
-                    trigger_time += timedelta(days=1)
+                from app.intelligence.medication_schedule import get_next_dose_occurrences
                 from core.scheduler.task_scheduler import scheduler
-                scheduler.schedule_unified_reminders(
-                    module="medication",
-                    item_id=existing.id,
-                    title=existing.name,
-                    trigger_time=trigger_time,
-                    user_id=user_id,
-                    reminders_enabled=existing.notifications_enabled,
-                    call_reminders=existing.call_reminders,
-                    reminder_minutes=existing.reminder_minutes,
-                )
-            except Exception:
-                pass
+                scheduler.cancel_entity_jobs("medication", existing.id)
+                occurrences = get_next_dose_occurrences(existing)
+                for t_str, next_dt in occurrences:
+                    job_suffix = t_str.replace(":", "")
+                    scheduler.schedule_unified_reminders(
+                        module="medication",
+                        item_id=f"{existing.id}_{job_suffix}",
+                        title=f"{existing.name} ({t_str})",
+                        trigger_time=next_dt,
+                        user_id=user_id,
+                        reminders_enabled=existing.notifications_enabled,
+                        call_reminders=existing.call_reminders,
+                        reminder_minutes=existing.reminder_minutes,
+                        reminder_channel=existing.reminder_channel,
+                    )
+            except Exception as e:
+                logger.warning(f"Failed to reschedule medication reminders: {e}")
 
-            if changed_fields:
-                msg = f"Updated medication \"{existing.name}\": {', '.join(changed_fields)}."
-            else:
-                msg = f"Medication \"{existing.name}\" is already scheduled at {existing.time} ({existing.dosage})."
-
+            msg = f"Updated medication \"{existing.name}\": {', '.join(changed_fields)}." if changed_fields else f"Medication \"{existing.name}\" is already scheduled at {existing.time} ({existing.dosage})."
             logger.info(f"[DOMAIN] Deduplication matched '{existing.name}' -> updated in place: {changed_fields}")
             return {
                 "status": "success",
                 "message": msg,
-                "data": {"name": existing.name, "time": existing.time, "dosage": existing.dosage, "frequency": existing.frequency}
+                "data": {
+                    "id": existing.id,
+                    "name": existing.name,
+                    "time": existing.time,
+                    "dosage": existing.dosage,
+                    "strength": existing.strength,
+                    "frequency": existing.frequency,
+                    "days": existing.days,
+                    "food_instruction": existing.food_instruction,
+                    "stock_quantity": existing.stock_quantity,
+                }
             }
 
         u_obj = await db.get(User, user_id)
@@ -1757,254 +2369,434 @@ async def _process_medication(action: str, entities: dict, user_id: str, db: Asy
         final_chan = explicit_chan or user_def_chan
         call_rem = final_chan in ("call", "both")
 
+        first_med_name = _dose_label(clean_name, dose_times[0]) if len(dose_times) > 1 else clean_name
         med = Medication(
             id=str(uuid.uuid4()),
             user_id=user_id,
-            name=name,
+            name=first_med_name,
             dosage=entities.get("dosage", ""),
+            strength=entities.get("strength"),
+            dosage_form=entities.get("dosage_form"),
+            dose_quantity=str(entities.get("dose_quantity") or "1"),
+            dose_unit=entities.get("dose_unit"),
+            route=entities.get("route"),
+            site=entities.get("site"),
             time=med_time,
             frequency=entities.get("frequency", "daily"),
             days=entities.get("days"),
+            food_instruction=entities.get("food_instruction"),
+            food_timing=entities.get("food_timing"),
+            recurrence_rule=entities.get("recurrence_rule", "daily"),
+            specific_dates=entities.get("specific_dates"),
+            stock_quantity=float(entities["stock_quantity"]) if entities.get("stock_quantity") is not None else None,
+            stock_unit=entities.get("stock_unit"),
             instructions=entities.get("instructions"),
             notifications_enabled=True,
             call_reminders=call_rem,
             reminder_channel=final_chan,
             reminder_minutes=int(entities.get("reminder_minutes", 5)),
+            is_active=True,
         )
         db.add(med)
 
         try:
-            hour, minute = map(int, med.time.split(':'))
-            now = datetime.utcnow()
-            trigger_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if trigger_time < now:
-                trigger_time += timedelta(days=1) # Next occurrence
-                
+            from app.intelligence.medication_schedule import get_next_dose_occurrences
             from core.scheduler.task_scheduler import scheduler
-            scheduler.schedule_unified_reminders(
-                module="medication",
-                item_id=med.id,
-                title=med.name,
-                trigger_time=trigger_time,
-                user_id=user_id,
-                reminders_enabled=med.notifications_enabled,
-                call_reminders=med.call_reminders,
-                reminder_minutes=med.reminder_minutes,
-                reminder_channel=final_chan,
-            )
-            await _add_user_reminder_row(
-                db, user_id, f"Take {med.name}", "daily_checkins", trigger_time
-            )
+            occurrences = get_next_dose_occurrences(med)
+            for t_str, next_dt in occurrences:
+                job_suffix = t_str.replace(":", "")
+                scheduler.schedule_unified_reminders(
+                    module="medication",
+                    item_id=f"{med.id}_{job_suffix}",
+                    title=f"{med.name} ({t_str})",
+                    trigger_time=next_dt,
+                    user_id=user_id,
+                    reminders_enabled=med.notifications_enabled,
+                    call_reminders=med.call_reminders,
+                    reminder_minutes=med.reminder_minutes,
+                    reminder_channel=final_chan,
+                )
+                await _add_user_reminder_row(
+                    db, user_id, f"Take {med.name} ({t_str})", "daily_checkins", next_dt
+                )
         except Exception as e:
-            logger.warning(f"Failed to schedule medication reminder: {e}")
+            logger.warning(f"Failed to schedule medication reminders: {e}")
 
         # ── Remaining doses of a multi-dose schedule ─────────────────────────
-        # The block above created the FIRST dose. Without this a twice-daily
-        # medicine had no second dose, so no second reminder call ever fired.
         for extra_time in dose_times[1:]:
             if extra_time == med.time:
                 continue
-                
-            extra_name = _dose_label(name, extra_time)
+
+            extra_name = _dose_label(clean_name, extra_time)
             extra_existing = (await db.execute(
                 select(Medication).where(
                     Medication.user_id == user_id,
                     Medication.name == extra_name,
-                    Medication.time == extra_time
+                    Medication.time == extra_time,
                 )
             )).scalars().first()
             if extra_existing:
                 continue
-                
-            extra = Medication(
+
+            extra_med = Medication(
                 id=str(uuid.uuid4()),
                 user_id=user_id,
                 name=extra_name,
                 dosage=med.dosage,
+                strength=med.strength,
+                dosage_form=med.dosage_form,
+                dose_quantity=med.dose_quantity,
+                dose_unit=med.dose_unit,
+                route=med.route,
+                site=med.site,
                 time=extra_time,
                 frequency=med.frequency,
                 days=med.days,
+                food_instruction=med.food_instruction,
+                food_timing=med.food_timing,
+                recurrence_rule=med.recurrence_rule,
+                specific_dates=med.specific_dates,
+                stock_quantity=med.stock_quantity,
+                stock_unit=med.stock_unit,
                 instructions=med.instructions,
+                notifications_enabled=True,
+                call_reminders=call_rem,
+                reminder_channel=final_chan,
+                reminder_minutes=int(entities.get("reminder_minutes", 5)),
+                is_active=True,
             )
-            db.add(extra)
+            db.add(extra_med)
             try:
-                hour, minute = map(int, extra.time.split(':'))
-                now = datetime.utcnow()
-                trigger_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                if trigger_time < now:
-                    trigger_time += timedelta(days=1)
-
+                from app.intelligence.medication_schedule import get_next_dose_occurrences
                 from core.scheduler.task_scheduler import scheduler
-                scheduler.schedule_unified_reminders(
-                    module="medication",
-                    item_id=extra.id,
-                    title=extra.name,
-                    trigger_time=trigger_time,
-                    user_id=user_id,
-                    reminders_enabled=extra.notifications_enabled,
-                    call_reminders=extra.call_reminders,
-                    reminder_minutes=extra.reminder_minutes
-                )
-                await _add_user_reminder_row(
-                    db, user_id, f"Take {extra.name}", "daily_checkins", trigger_time
-                )
+                occurrences = get_next_dose_occurrences(extra_med)
+                for t_str, next_dt in occurrences:
+                    job_suffix = t_str.replace(":", "")
+                    scheduler.schedule_unified_reminders(
+                        module="medication",
+                        item_id=f"{extra_med.id}_{job_suffix}",
+                        title=f"{extra_med.name} ({t_str})",
+                        trigger_time=next_dt,
+                        user_id=user_id,
+                        reminders_enabled=extra_med.notifications_enabled,
+                        call_reminders=extra_med.call_reminders,
+                        reminder_minutes=extra_med.reminder_minutes,
+                        reminder_channel=final_chan,
+                    )
+                    await _add_user_reminder_row(
+                        db, user_id, f"Take {extra_med.name} ({t_str})", "daily_checkins", next_dt
+                    )
             except Exception as e:
                 logger.warning(f"Failed to schedule extra medication reminder: {e}")
 
-        return {"status": "success", "message": f"Added medication {name}", "data": {"name": med.name, "time": med.time, "dosage": med.dosage, "frequency": med.frequency}}
+        return {
+            "status": "success",
+            "message": f"Added medication {med.name} ({med.dosage})",
+            "data": {
+                "id": med.id,
+                "name": med.name,
+                "time": med.time,
+                "dosage": med.dosage,
+                "strength": med.strength,
+                "frequency": med.frequency,
+                "days": med.days,
+                "food_instruction": med.food_instruction,
+                "stock_quantity": med.stock_quantity,
+                "recurrence_rule": med.recurrence_rule,
+            }
+        }
+
+    elif action in ("complete_dose", "mark_taken", "log_taken", "take"):
+        # Log that user took a specific dose
+        target_name = entities.get("name") or entities.get("medicine_name") or name
+        med = None
+        if target_name:
+            target_core = _core_med_key(target_name)
+            stmt = select(Medication).where(Medication.user_id == user_id)
+            for m in (await db.execute(stmt)).scalars().all():
+                if target_core in _core_med_key(m.name) or _core_med_key(m.name) in target_core:
+                    med = m
+                    break
+        if not med:
+            # Pick first active medication for today
+            now_d = datetime.utcnow().date()
+            stmt = select(Medication).where(Medication.user_id == user_id, Medication.is_active == True)
+            for m in (await db.execute(stmt)).scalars().all():
+                if is_medication_due_on(m, now_d):
+                    med = m
+                    break
+        if not med:
+            return {"status": "error", "message": "No active medication found to log dose."}
+
+        # Check if already logged today
+        today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        stmt_log = select(MedicationLog).where(
+            MedicationLog.medication_id == med.id,
+            MedicationLog.status == "taken",
+            MedicationLog.taken_at >= today_start
+        )
+        existing_log = (await db.execute(stmt_log)).scalars().first()
+        if existing_log:
+            return {
+                "status": "success",
+                "message": f"{med.name} dose was already recorded as taken for today.",
+                "data": {"id": med.id, "name": med.name, "status": "already_taken", "remaining_stock": med.stock_quantity}
+            }
+
+        log_entry = MedicationLog(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            medication_id=med.id,
+            scheduled_time=str(med.time or "09:00"),
+            taken_at=datetime.utcnow(),
+            status="taken",
+            source=entities.get("source", "chat"),
+            notes=f"Took {med.name} ({med.dosage or med.dose_quantity}) at {datetime.now().strftime('%H:%M on %d %b %Y')}",
+        )
+        db.add(log_entry)
+
+        # Decrement stock if enabled
+        if med.stock_quantity is not None and med.stock_quantity > 0:
+            qty_val = 1.0
+            try:
+                qty_val = float(med.dose_quantity or 1.0)
+            except (ValueError, TypeError):
+                qty_val = 1.0
+            med.stock_quantity = max(0.0, med.stock_quantity - qty_val)
+
+        return {
+            "status": "success",
+            "message": f"Recorded that you took {med.name} ({med.dosage}).",
+            "data": {"id": med.id, "name": med.name, "log_id": log_entry.id, "status": "taken", "remaining_stock": med.stock_quantity}
+        }
+
+    elif action in ("undo_dose", "undo_taken", "undo"):
+        target_name = entities.get("name") or name
+        stmt = select(Medication).where(Medication.user_id == user_id)
+        if target_name:
+            target_core = _core_med_key(target_name)
+            med = None
+            for m in (await db.execute(stmt)).scalars().all():
+                if target_core in _core_med_key(m.name) or _core_med_key(m.name) in target_core:
+                    med = m
+                    break
+        else:
+            med = (await db.execute(stmt.limit(1))).scalars().first()
+        if not med:
+            return {"status": "error", "message": "No medication found to undo."}
+
+        today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        stmt_log = select(MedicationLog).where(
+            MedicationLog.medication_id == med.id,
+            MedicationLog.status == "taken",
+            MedicationLog.taken_at >= today_start
+        ).order_by(MedicationLog.taken_at.desc())
+        latest_log = (await db.execute(stmt_log)).scalars().first()
+        if not latest_log:
+            return {"status": "error", "message": f"No taken dose found for {med.name} today to undo."}
+
+        # Restore stock if tracked
+        if med.stock_quantity is not None:
+            qty_val = 1.0
+            try:
+                qty_val = float(med.dose_quantity or 1.0)
+            except (ValueError, TypeError):
+                qty_val = 1.0
+            med.stock_quantity += qty_val
+
+        await db.delete(latest_log)
+        return {
+            "status": "success",
+            "message": f"Undid taken dose for {med.name}.",
+            "data": {"id": med.id, "name": med.name, "status": "undone", "remaining_stock": med.stock_quantity}
+        }
+
+    elif action in ("skip_dose", "skip"):
+        target_name = entities.get("name") or name
+        stmt = select(Medication).where(Medication.user_id == user_id)
+        if target_name:
+            target_core = _core_med_key(target_name)
+            med = None
+            for m in (await db.execute(stmt)).scalars().all():
+                if target_core in _core_med_key(m.name) or _core_med_key(m.name) in target_core:
+                    med = m
+                    break
+        else:
+            med = (await db.execute(stmt.limit(1))).scalars().first()
+        if not med:
+            return {"status": "error", "message": "No medication found to skip."}
+
+        log_entry = MedicationLog(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            medication_id=med.id,
+            scheduled_time=str(med.time or "09:00"),
+            taken_at=datetime.utcnow(),
+            status="skipped",
+            source=entities.get("source", "chat"),
+            notes=f"Skipped {med.name} dose at {datetime.now().strftime('%H:%M on %d %b %Y')}",
+        )
+        db.add(log_entry)
+        return {"status": "success", "message": f"Marked {med.name} dose as skipped.", "data": {"id": med.id, "name": med.name}}
 
     elif action == "update":
-        def _core_med_key(val: str) -> str:
-            s = re.sub(r"^(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|half)\s+", "", str(val or "").strip(), flags=re.IGNORECASE)
-            s = re.sub(r"\b(tablets?|pills?|capsules?|drops?|syrups?|injections?)\b", "", s, flags=re.IGNORECASE)
-            return s.strip(" ,.-").lower()
-
         med = None
         search_target = entities.get("target") or entities.get("original_name") or name
         if search_target:
-            stmt = select(Medication).where(
-                Medication.user_id == user_id,
-                Medication.name.ilike(f"%{search_target}%")
-            ).order_by(Medication.created_at.desc()).limit(1)
-            med = (await db.execute(stmt)).scalars().first()
+            target_core = _core_med_key(search_target)
+            stmt_all = select(Medication).where(Medication.user_id == user_id).order_by(Medication.created_at.desc())
+            for m in (await db.execute(stmt_all)).scalars().all():
+                if target_core and (_core_med_key(m.name) == target_core or target_core in _core_med_key(m.name)):
+                    med = m
+                    break
 
-            if not med:
-                target_core = _core_med_key(search_target)
-                stmt_all = select(Medication).where(Medication.user_id == user_id).order_by(Medication.created_at.desc())
-                for m in (await db.execute(stmt_all)).scalars().all():
-                    if target_core and _core_med_key(m.name) == target_core:
-                        med = m
-                        break
-
-        # Fallback to most recent medication if user is correcting/amending recent entry
         if not med:
             stmt_recent = select(Medication).where(Medication.user_id == user_id).order_by(Medication.created_at.desc()).limit(1)
             med = (await db.execute(stmt_recent)).scalars().first()
-            if med and not entities.get("new_name") and name and _core_med_key(name) != _core_med_key(med.name):
-                entities["new_name"] = name
 
         if not med:
             return {"status": "error", "message": f"Could not find medication '{name or 'that item'}' to update."}
 
         changed: list[str] = []
-
-        new_name = entities.get("new_name")
-        if not new_name and "name" in entities:
-            cand = str(entities["name"]).strip()
-            if cand and _core_med_key(cand) and _core_med_key(cand) != _core_med_key(med.name):
-                new_name = cand
-
+        new_name = entities.get("new_name") or entities.get("new_title")
         if new_name:
-            old_name = med.name
-            med.name = new_name
-            changed.append(f"name -> {new_name}")
-
+            med.name = str(new_name).strip()
+            changed.append(f"name -> {med.name}")
         if "dosage" in entities:
             med.dosage = str(entities["dosage"])
             changed.append(f"dosage -> {entities['dosage']}")
+        if "strength" in entities:
+            med.strength = str(entities["strength"])
+            changed.append(f"strength -> {entities['strength']}")
         if "time" in entities:
             med.time = str(entities["time"])
             changed.append(f"time -> {entities['time']}")
         if "frequency" in entities:
             med.frequency = str(entities["frequency"])
             changed.append(f"frequency -> {entities['frequency']}")
+        if "days" in entities:
+            med.days = str(entities["days"])
+            changed.append(f"days -> {entities['days']}")
+        if "food_instruction" in entities:
+            med.food_instruction = str(entities["food_instruction"])
+            changed.append(f"food instruction -> {entities['food_instruction']}")
+        if "stock_quantity" in entities:
+            med.stock_quantity = float(entities["stock_quantity"])
+            changed.append(f"stock -> {entities['stock_quantity']}")
+        if "is_active" in entities:
+            med.is_active = bool(entities["is_active"])
+            changed.append(f"active -> {entities['is_active']}")
 
-        # Reschedule if time was changed
         try:
-            hour, minute = map(int, med.time.split(':'))
-            now = datetime.utcnow()
-            trigger_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if trigger_time < now:
-                trigger_time += timedelta(days=1)
-            from core.scheduler.task_scheduler import scheduler
-            scheduler.schedule_unified_reminders(
-                module="medication",
-                item_id=med.id,
-                title=med.name,
-                trigger_time=trigger_time,
-                user_id=user_id,
-                reminders_enabled=med.notifications_enabled,
-                call_reminders=med.call_reminders,
-                reminder_minutes=med.reminder_minutes
-            )
-            await _add_user_reminder_row(db, user_id, f"Take {med.name}", "daily_checkins", trigger_time)
+            next_dt = get_next_medication_occurrence(med)
+            if next_dt:
+                from core.scheduler.task_scheduler import scheduler
+                scheduler.schedule_unified_reminders(
+                    module="medication",
+                    item_id=med.id,
+                    title=med.name,
+                    trigger_time=next_dt,
+                    user_id=user_id,
+                    reminders_enabled=med.notifications_enabled,
+                    call_reminders=med.call_reminders,
+                    reminder_minutes=med.reminder_minutes,
+                )
+                await _add_user_reminder_row(db, user_id, f"Take {med.name}", "daily_checkins", next_dt)
         except Exception:
             pass
 
-        change_summary = ", ".join(changed) if changed else "no fields changed"
-        logger.info(f"[DOMAIN] Updated medication '{med.name}': {change_summary} for {user_id}")
-
-        if changed:
-            say_msg = f"Got it - updated \"{med.name}\": {', '.join(changed)}."
-        else:
-            say_msg = f"Medication \"{med.name}\" is already up to date."
-
         return {
             "status": "success",
-            "message": say_msg,
-            "data": {"name": med.name, "time": med.time, "dosage": med.dosage, "frequency": med.frequency}
+            "message": f"Updated {med.name}: {', '.join(changed) if changed else 'saved'}.",
+            "data": {
+                "id": med.id,
+                "name": med.name,
+                "time": med.time,
+                "dosage": med.dosage,
+                "strength": med.strength,
+                "frequency": med.frequency,
+                "days": med.days,
+                "food_instruction": med.food_instruction,
+                "stock_quantity": med.stock_quantity,
+            }
         }
 
-
-        
     elif action == "read":
-        stmt = select(Medication).where(Medication.user_id == user_id)
-        if name: stmt = stmt.where(Medication.name.ilike(f"%{name}%"))
-        meds = (await db.execute(stmt)).scalars().all()
-        if not meds: return {"status": "success", "data": [], "message": "No matching medications."}
-        data = [{"name": m.name, "dosage": m.dosage, "time": m.time, "frequency": m.frequency} for m in meds]
-        return {"status": "success", "data": data, "message": f"Found {len(meds)} medications."}
+        stmt = select(Medication).where(Medication.user_id == user_id, Medication.is_active == True)
+        meds = (await db.execute(stmt.order_by(Medication.created_at.desc()))).scalars().all()
+        if not meds:
+            return {"status": "success", "data": [], "message": "You have no active medications."}
+
+        target_slot = entities.get("slot", "").lower()
+        now_d = datetime.utcnow().date()
+        due_meds = [m for m in meds if is_medication_due_on(m, now_d)]
+
+        if "tonight" in target_slot or "night" in target_slot or "rathri" in target_slot:
+            due_meds = [m for m in due_meds if int(m.time.split(":")[0]) >= 18]
+        elif "morning" in target_slot or "ravile" in target_slot:
+            due_meds = [m for m in due_meds if int(m.time.split(":")[0]) < 12]
+
+        data = [
+            {
+                "id": m.id,
+                "name": m.name,
+                "dosage": m.dosage,
+                "strength": m.strength,
+                "time": m.time,
+                "frequency": m.frequency,
+                "days": m.days,
+                "food_instruction": m.food_instruction,
+            }
+            for m in due_meds
+        ]
+        summary_lines = [f"• {m['name']} ({m['dosage']}) at {m['time']}" for m in data]
+        return {
+            "status": "success",
+            "data": data,
+            "message": f"You have {len(data)} scheduled medication(s):\n" + "\n".join(summary_lines)
+        }
 
     elif action == "delete":
-        med = None
         clean_name = str(name or "").strip()
-
-        def _core_med_key(val: str) -> str:
-            s = re.sub(r"^(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|half)\s+", "", str(val or "").strip(), flags=re.IGNORECASE)
-            s = re.sub(r"\b(tablets?|pills?|capsules?|drops?|syrups?|injections?)\b", "", s, flags=re.IGNORECASE)
-            return s.strip(" ,.-").lower()
-
+        med = None
         if clean_name and clean_name.lower() not in ("that", "it", "this", "all", "everything"):
-            # Try exact / partial match
-            stmt = select(Medication).where(
-                Medication.user_id == user_id,
-                Medication.name.ilike(f"%{clean_name}%")
-            ).order_by(Medication.created_at.desc())
-            med = (await db.execute(stmt)).scalars().first()
-            if not med:
-                # Try core name match
-                core_target = _core_med_key(clean_name)
-                stmt_all = select(Medication).where(Medication.user_id == user_id).order_by(Medication.created_at.desc())
-                for m in (await db.execute(stmt_all)).scalars().all():
-                    m_core = _core_med_key(m.name)
-                    if core_target and m_core and (core_target == m_core or core_target in m_core or m_core in core_target):
-                        med = m
-                        break
+            core_target = _core_med_key(clean_name)
+            stmt_all = select(Medication).where(Medication.user_id == user_id).order_by(Medication.created_at.desc())
+            for m in (await db.execute(stmt_all)).scalars().all():
+                m_core = _core_med_key(m.name)
+                if core_target and m_core and (core_target == m_core or core_target in m_core or m_core in core_target):
+                    med = m
+                    break
 
         if not med and (not clean_name or clean_name.lower() in ("that", "it", "this")):
-            # Contextual delete: target latest medication
-            stmt = select(Medication).where(Medication.user_id == user_id).order_by(Medication.created_at.desc()).limit(1)
-            med = (await db.execute(stmt)).scalars().first()
+            stmt_recent = select(Medication).where(Medication.user_id == user_id).order_by(Medication.created_at.desc()).limit(1)
+            med = (await db.execute(stmt_recent)).scalars().first()
 
         if med:
             del_name = med.name
+            del_id = med.id
             await db.delete(med)
             try:
                 from core.scheduler.task_scheduler import scheduler
-                scheduler.cancel_reminders(f"medication_{med.id}")
+                scheduler.cancel_reminders(f"medication_{del_id}")
+                scheduler.cancel_entity_jobs("medication", del_id)
             except Exception:
                 pass
-            # Purge stale Memory rows so "what are my meds?" never resurfaces
-            # a medication the AI just deleted (same fix as UI delete path).
             try:
                 await purge_memory_for_record(user_id, "medication", del_name, db)
             except Exception as _pe:
                 logger.debug(f"[DOMAIN] medication delete memory purge skipped: {_pe}")
-            return {"status": "success", "message": f"Deleted medication '{del_name}', id={med.id if med else None}", "data": {"id": med.id if med else None, "name": del_name}}
+            return {"status": "success", "message": f"Deleted medication '{del_name}'.", "data": {"id": del_id, "name": del_name}}
 
         if not entities or (clean_name and clean_name.lower() in ("all", "everything")):
             from sqlalchemy import delete
             await db.execute(delete(Medication).where(Medication.user_id == user_id))
+            try:
+                from core.scheduler.task_scheduler import scheduler
+                for m in (await db.execute(select(Medication).where(Medication.user_id == user_id))).scalars().all():
+                    scheduler.cancel_entity_jobs("medication", m.id)
+            except Exception:
+                pass
             return {"status": "success", "message": "Deleted all medications."}
 
         return {"status": "error", "message": f"Could not find medication '{clean_name}' to delete."}
@@ -2016,18 +2808,22 @@ async def _process_calendar(action: str, entities: dict, user_id: str, db: Async
     title = entities.get("name", entities.get("title", ""))
     
     if action == "create":
-        time_str = entities.get("time")
+        time_str = entities.get("time") or "06:00"
         date_str = entities.get("date")
         datetime_str = None
-        if date_str and time_str:
+        if date_str:
             datetime_str = f"{date_str} {time_str}"
-        elif date_str:
-            datetime_str = f"{date_str} 00:00:00"
-        elif time_str:
-            today_str = datetime.utcnow().strftime("%Y-%m-%d")
-            datetime_str = f"{today_str} {time_str}"
+        else:
+            zone = ZoneInfo("Asia/Kolkata")
+            now_local = datetime.now(zone)
+            target_date = now_local.date()
+            if now_local.hour >= 6:
+                target_date += timedelta(days=1)
+            target_local = datetime.combine(target_date, datetime.min.time().replace(hour=6, minute=0), tzinfo=zone)
+            dt_utc = target_local.astimezone(timezone.utc).replace(tzinfo=None)
+            datetime_str = dt_utc.strftime("%Y-%m-%d %H:%M:%S")
             
-        dt = _safe_parse_dt(datetime_str) or datetime.utcnow() if datetime_str else datetime.utcnow()
+        dt = _safe_parse_dt(datetime_str) or datetime.utcnow()
         
         u_obj = await db.get(User, user_id)
         user_def_chan = getattr(u_obj, "default_reminder_channel", "both") or "both"
@@ -2189,113 +2985,264 @@ def _clean_inventory_specs(raw_name: str, raw_status: str | None = None, entitie
 
 async def _process_inventory(action: str, entities: dict, user_id: str, db: AsyncSession) -> dict:
     from models.database import InventoryItem
-    raw_item = (entities.get("name") or entities.get("item_name") or entities.get("item") or "").strip()
-    raw_status = entities.get("status")
+    from app.intelligence.inventory_parser import clean_canonical_item_name, resolve_category
 
-    parsed_info = _clean_inventory_specs(raw_item, raw_status, entities)
-    item = parsed_info["name"]
-    unit = parsed_info["unit"]
-    status = parsed_info["status"]
-    parsed_qty = parsed_info["quantity"]
+    raw_item = (entities.get("name") or entities.get("item_name") or entities.get("item") or "").strip()
+    item = clean_canonical_item_name(raw_item) if raw_item else ""
+    unit = entities.get("unit")
+    status = entities.get("status") or "to_buy"
+    need_status = entities.get("need_status") or ("out_of_stock" if status == "out_of_stock" else ("running_low" if status == "low" else "normal"))
+    purchase_status = entities.get("purchase_status") or ("needed" if status in ("to_buy", "low", "out_of_stock") else "not_needed")
 
     # Reject generic dummy query terms
     if item.lower() in ("products", "shopping", "groceries", "items", "things", "shopping with groceries", "shopping item", "something", "item"):
-        return {"status": "success", "message": "Ignored generic term", "data": {}}
+        if action != "read":
+            return {"status": "success", "message": "Ignored generic term", "data": {}}
 
     is_increment = bool(entities.get("is_increment", False))
-    inc_val = entities.get("increment_amount") or parsed_qty or 1.0
+    inc_val = entities.get("increment_amount")
 
-    if action == "create":
-        stmt = select(InventoryItem).where(InventoryItem.user_id == user_id, InventoryItem.name.ilike(f"%{item}%"))
+    # ── QUERY PURCHASE STATUS: "Have I bought the oil?" ──────────────────────
+    if action == "query_purchase":
+        stmt = select(InventoryItem).where(InventoryItem.user_id == user_id, InventoryItem.name.ilike(f"%{item}%")).order_by(InventoryItem.created_at.desc())
+        existing = (await db.execute(stmt)).scalars().first()
+        if not existing:
+            return {"status": "success", "message": f"'{item}' is not currently on your shopping list or inventory.", "data": {}}
+        if existing.purchase_status == "purchased" or (existing.status == "in_stock" and (existing.quantity_to_buy or 0) == 0):
+            return {"status": "success", "message": f"Yes, '{existing.name}' is already purchased and available at home.", "data": {"name": existing.name, "purchase_status": "purchased"}}
+        else:
+            qty_str = f" ({existing.quantity_to_buy:g} {existing.unit or ''})".strip() if existing.quantity_to_buy else ""
+            return {"status": "success", "message": f"No, '{existing.name}'{qty_str} is still pending on your shopping list.", "data": {"name": existing.name, "purchase_status": "needed"}}
+
+    # ── USE / CONSUME STOCK: "We used 1 kg of rice" ───────────────────────────
+    if action == "use":
+        stmt = select(InventoryItem).where(InventoryItem.user_id == user_id, InventoryItem.name.ilike(f"%{item}%")).order_by(InventoryItem.created_at.desc())
+        existing = (await db.execute(stmt)).scalars().first()
+        use_qty = float(entities.get("quantity") or 1.0)
+        if not existing:
+            return {"status": "error", "message": f"Could not find inventory item '{item}' to use."}
+        existing.quantity = max(0.0, (existing.quantity or 0.0) - use_qty)
+        if existing.quantity == 0.0:
+            existing.status = "out_of_stock"
+            existing.need_status = "out_of_stock"
+        existing.updated_at = datetime.utcnow()
+        u_str = f" {existing.unit}" if existing.unit else ""
+        return {
+            "status": "success",
+            "message": f"Used {use_qty:g}{u_str} of '{existing.name}'. Remaining home stock: {existing.quantity:g}{u_str}.",
+            "data": {"name": existing.name, "quantity": existing.quantity, "status": existing.status}
+        }
+
+    # ── REOPEN PURCHASED ITEM: "I still need rice; add it back" ───────────────
+    if action == "reopen":
+        stmt = select(InventoryItem).where(InventoryItem.user_id == user_id, InventoryItem.name.ilike(f"%{item}%")).order_by(InventoryItem.created_at.desc())
         existing = (await db.execute(stmt)).scalars().first()
         if existing:
-            if is_increment:
+            existing.purchase_status = "needed"
+            existing.status = "to_buy"
+            existing.updated_at = datetime.utcnow()
+            return {
+                "status": "success",
+                "message": f"Restored '{existing.name}' to your shopping list.",
+                "data": {"name": existing.name, "status": existing.status, "purchase_status": "needed"}
+            }
+        # If not existing, let it fall through to create below
+        action = "create"
+
+    # ── CREATE / ADD OR UPDATE IN PLACE ──────────────────────────────────────
+    if action == "create":
+        stmt = select(InventoryItem).where(InventoryItem.user_id == user_id, InventoryItem.name.ilike(f"%{item}%")).order_by(InventoryItem.created_at.desc())
+        existing = (await db.execute(stmt)).scalars().first()
+
+        req_stock_qty = entities.get("quantity")
+        req_tobuy_qty = entities.get("quantity_to_buy")
+        qty_status = entities.get("quantity_status") or ("specified" if (req_tobuy_qty is not None or req_stock_qty is not None) else "unspecified")
+
+        if existing:
+            # Explicit increment
+            if is_increment and inc_val:
                 existing.quantity = (existing.quantity or 0.0) + float(inc_val)
                 if existing.status in ("out_of_stock", "to_buy") and existing.quantity > 0:
                     existing.status = "in_stock"
                 existing.updated_at = datetime.utcnow()
-                return {"status": "success", "message": f"Added {inc_val:g} more '{item}'. Total is now {existing.quantity:g} {existing.unit or ''}".strip(), "data": {"name": existing.name, "quantity": existing.quantity, "status": existing.status}}
+                u_str = f" {existing.unit}" if existing.unit else ""
+                return {
+                    "status": "success",
+                    "message": f"Added {float(inc_val):g}{u_str} more '{existing.name}'. Total home stock is now {existing.quantity:g}{u_str}.",
+                    "data": {"name": existing.name, "quantity": existing.quantity, "status": existing.status}
+                }
 
-            existing.status = status
-            if status in ("to_buy", "out_of_stock", "needed"):
-                existing.quantity_to_buy = parsed_qty
-            else:
-                existing.quantity = parsed_qty
-                existing.quantity_to_buy = 0.0
+            # Update existing record fields safely preserving dual state
+            if req_stock_qty is not None:
+                existing.quantity = float(req_stock_qty)
+            if req_tobuy_qty is not None:
+                existing.quantity_to_buy = float(req_tobuy_qty)
+            elif status in ("to_buy", "out_of_stock", "low", "needed") and "quantity_to_buy" in entities:
+                existing.quantity_to_buy = None
+
             if unit:
                 existing.unit = unit
+            if entities.get("package_size"):
+                existing.package_size = entities["package_size"]
+            if entities.get("notes"):
+                existing.notes = entities["notes"]
+
+            existing.status = status
+            existing.need_status = need_status
+            existing.purchase_status = purchase_status
+            existing.quantity_status = qty_status
             existing.updated_at = datetime.utcnow()
-            return {"status": "success", "message": f"Updated inventory: '{item}' ({parsed_qty:g} {unit or ''}) is now {status}".strip(), "data": {"name": existing.name, "quantity": existing.quantity, "status": existing.status}}
 
-        # For brand-new item
-        if status in ("to_buy", "out_of_stock", "needed"):
-            stock_qty = 0.0
-            to_buy_qty = parsed_qty
-        else:
-            stock_qty = parsed_qty
-            to_buy_qty = 0.0
+            # Format descriptive response
+            unit_disp = f" {existing.unit}" if existing.unit else ""
+            if existing.quantity_to_buy is not None:
+                qty_desc = f"{existing.quantity_to_buy:g}{unit_disp}"
+            elif existing.quantity is not None and existing.quantity > 0:
+                qty_desc = f"{existing.quantity:g}{unit_disp} in stock"
+            else:
+                qty_desc = "quantity unspecified"
 
+            status_desc = "out of stock" if status == "out_of_stock" else ("running low" if status == "low" else "needed")
+            return {
+                "status": "success",
+                "message": f"Updated '{existing.name}' ({qty_desc} - {status_desc}) on shopping list.",
+                "data": {
+                    "id": existing.id,
+                    "name": existing.name,
+                    "quantity": existing.quantity,
+                    "quantity_to_buy": existing.quantity_to_buy,
+                    "unit": existing.unit,
+                    "status": existing.status,
+                    "purchase_status": existing.purchase_status,
+                }
+            }
+
+        # Brand-new record
         inv = InventoryItem(
             id=str(uuid.uuid4()),
             user_id=user_id,
             name=item,
-            category=entities.get("category", "Groceries"),
+            original_name=raw_item,
+            category=entities.get("category") or resolve_category(item),
             status=status,
-            quantity=stock_qty,
-            quantity_to_buy=to_buy_qty,
-            min_stock_threshold=float(entities.get("min_stock_threshold") or 0.0),
-            purchase_status="pending" if to_buy_qty > 0 else "none",
+            need_status=need_status,
+            purchase_status=purchase_status,
+            quantity=float(req_stock_qty) if req_stock_qty is not None else None,
+            quantity_to_buy=float(req_tobuy_qty) if req_tobuy_qty is not None else None,
+            quantity_status=qty_status,
             unit=unit,
+            package_size=entities.get("package_size"),
+            priority=entities.get("priority", "normal"),
+            notes=entities.get("notes"),
+            source=entities.get("source", "ai_chat"),
             created_at=datetime.utcnow(),
             updated_at=datetime.utcnow(),
         )
         db.add(inv)
-        qty_display = f"{to_buy_qty:g} {unit or ''}" if to_buy_qty > 0 else f"{stock_qty:g} {unit or ''}"
-        return {"status": "success", "message": f"Added '{item}' ({qty_display.strip()} - {status}) to inventory", "data": {"name": inv.name, "quantity": inv.quantity, "quantity_to_buy": inv.quantity_to_buy, "status": inv.status}}
 
+        unit_disp = f" {inv.unit}" if inv.unit else ""
+        if inv.quantity_to_buy is not None:
+            qty_desc = f"{inv.quantity_to_buy:g}{unit_disp}"
+        elif inv.quantity is not None and inv.quantity > 0:
+            qty_desc = f"{inv.quantity:g}{unit_disp} at home"
+        else:
+            qty_desc = "unspecified quantity"
+
+        if status == "out_of_stock":
+            msg = f"Added '{inv.name}' to shopping list (out of stock, {qty_desc})."
+        elif status == "low":
+            msg = f"Recorded '{inv.name}' as running low ({qty_desc}) on shopping list."
+        else:
+            msg = f"Added '{inv.name}' ({qty_desc}) to your shopping list."
+
+        return {
+            "status": "success",
+            "message": msg,
+            "data": {
+                "id": inv.id,
+                "name": inv.name,
+                "quantity": inv.quantity,
+                "quantity_to_buy": inv.quantity_to_buy,
+                "unit": inv.unit,
+                "status": inv.status,
+                "purchase_status": inv.purchase_status,
+            }
+        }
+
+    # ── UPDATE RECORD: "Change the rice quantity to 5 kg" ────────────────────
     elif action == "update":
         stmt = select(InventoryItem).where(InventoryItem.user_id == user_id, InventoryItem.name.ilike(f"%{item}%")).order_by(InventoryItem.created_at.desc())
         inv = (await db.execute(stmt)).scalars().first()
         if not inv:
             return {"status": "error", "message": f"Could not find inventory item '{item}' to update."}
 
-        if is_increment:
+        if is_increment and inc_val:
             inv.quantity = (inv.quantity or 0.0) + float(inc_val)
-        elif status in ("to_buy", "out_of_stock", "needed"):
-            inv.quantity_to_buy = parsed_qty
-            inv.status = status
         else:
-            inv.quantity = parsed_qty
-            inv.status = status
-        if unit:
-            inv.unit = unit
-        inv.updated_at = datetime.utcnow()
-        return {"status": "success", "message": f"Updated inventory item '{inv.name}'", "data": {"name": inv.name, "quantity": inv.quantity, "status": inv.status}}
+            if "quantity_to_buy" in entities:
+                inv.quantity_to_buy = float(entities["quantity_to_buy"]) if entities["quantity_to_buy"] is not None else None
+            elif "quantity" in entities and entities.get("quantity") is not None:
+                inv.quantity_to_buy = float(entities["quantity"])
+            if "status" in entities:
+                inv.status = entities["status"]
+            if "need_status" in entities:
+                inv.need_status = entities["need_status"]
+            if "purchase_status" in entities:
+                inv.purchase_status = entities["purchase_status"]
+            if "unit" in entities and entities["unit"]:
+                inv.unit = entities["unit"]
+            if "category" in entities and entities["category"]:
+                inv.category = entities["category"]
+            if "notes" in entities:
+                inv.notes = entities["notes"]
 
-    elif action == "complete":
+        inv.updated_at = datetime.utcnow()
+        u_str = f" {inv.unit}" if inv.unit else ""
+        q_str = f"{inv.quantity_to_buy:g}{u_str}" if inv.quantity_to_buy is not None else "unspecified"
+        return {
+            "status": "success",
+            "message": f"Updated '{inv.name}' quantity to {q_str}.",
+            "data": {"id": inv.id, "name": inv.name, "quantity_to_buy": inv.quantity_to_buy, "status": inv.status}
+        }
+
+    # ── COMPLETE / MARK PURCHASED: "I bought the rice" ───────────────────────
+    elif action in ("complete", "mark_purchased"):
         stmt = select(InventoryItem).where(InventoryItem.user_id == user_id, InventoryItem.name.ilike(f"%{item}%")).order_by(InventoryItem.created_at.desc())
         inv = (await db.execute(stmt)).scalars().first()
         if not inv:
-            return {"status": "error", "message": f"Could not find inventory item '{item}' to mark purchased."}
-        purchased_quantity = inv.quantity_to_buy or parsed_qty or 1.0
-        inv.quantity = (inv.quantity or 0.0) + purchased_quantity
+            return {"status": "error", "message": f"Could not find shopping item '{item}' to mark purchased."}
+
+        purchased_qty = float(entities.get("quantity") or inv.quantity_to_buy or 1.0)
+        inv.quantity = (inv.quantity or 0.0) + purchased_qty
         inv.quantity_to_buy = 0.0
         inv.status = "in_stock"
         inv.purchase_status = "purchased"
         inv.last_restocked = datetime.utcnow()
         inv.updated_at = datetime.utcnow()
-        return {"status": "success", "message": f"Marked '{inv.name}' as purchased and restocked.", "data": {"name": inv.name, "quantity": inv.quantity, "status": inv.status}}
+        u_str = f" {inv.unit}" if inv.unit else ""
+        return {
+            "status": "success",
+            "message": f"Marked '{inv.name}' as purchased. Home stock updated to {inv.quantity:g}{u_str}.",
+            "data": {"id": inv.id, "name": inv.name, "quantity": inv.quantity, "status": inv.status, "purchase_status": "purchased"}
+        }
 
+    # ── READ / QUERY: "What do we need to buy?", "Show my shopping list" ─────
     elif action == "read":
         stmt = select(InventoryItem).where(InventoryItem.user_id == user_id)
-        # If user specifically asked for shopping / what to buy
         filter_status = str(entities.get("status") or "").lower()
+
         if filter_status in ("to_buy", "needed", "out_of_stock", "shopping"):
-            stmt = stmt.where((InventoryItem.status.in_(("to_buy", "out_of_stock", "low", "needed"))) | (InventoryItem.quantity_to_buy > 0))
+            stmt = stmt.where(
+                (InventoryItem.purchase_status == "needed") |
+                (InventoryItem.status.in_(("to_buy", "out_of_stock", "low", "needed"))) |
+                ((InventoryItem.quantity_to_buy.is_not(None)) & (InventoryItem.quantity_to_buy > 0))
+            )
+        elif filter_status == "in_stock":
+            stmt = stmt.where(InventoryItem.status == "in_stock")
         elif item:
             stmt = stmt.where(InventoryItem.name.ilike(f"%{item}%"))
 
-        invs = (await db.execute(stmt)).scalars().all()
+        invs = (await db.execute(stmt.order_by(InventoryItem.created_at.desc()))).scalars().all()
         if not invs:
             if filter_status in ("to_buy", "needed", "shopping"):
                 return {"status": "success", "data": [], "message": "Your shopping list is clear — nothing needs to be bought right now."}
@@ -2303,30 +3250,50 @@ async def _process_inventory(action: str, entities: dict, user_id: str, db: Asyn
 
         data = [
             {
+                "id": i.id,
                 "name": i.name,
+                "category": i.category or "Groceries",
                 "quantity": i.quantity,
-                "quantity_to_buy": getattr(i, "quantity_to_buy", 0.0),
+                "quantity_to_buy": i.quantity_to_buy,
+                "quantity_status": i.quantity_status,
                 "unit": i.unit,
-                "status": i.status
+                "status": i.status,
+                "need_status": i.need_status,
+                "purchase_status": i.purchase_status,
             }
             for i in invs
         ]
-        items_summary = ", ".join([f"{i.name} ({i.quantity_to_buy or i.quantity:g} {i.unit or ''})".strip() for i in invs])
-        return {"status": "success", "data": data, "message": f"Items to buy / restock: {items_summary}"}
+        items_summary = []
+        for i in invs:
+            u = f" {i.unit}" if i.unit else ""
+            if i.quantity_to_buy is not None:
+                items_summary.append(f"{i.name} ({i.quantity_to_buy:g}{u})")
+            elif i.quantity is not None and i.quantity > 0:
+                items_summary.append(f"{i.name} ({i.quantity:g}{u} in stock)")
+            else:
+                items_summary.append(f"{i.name} (unspecified)")
 
+        return {
+            "status": "success",
+            "data": data,
+            "message": f"Shopping list ({len(invs)} items):\n• " + "\n• ".join(items_summary)
+        }
+
+    # ── DELETE / REMOVE: "Remove biscuits from my shopping list" ──────────────
     elif action == "delete":
-        if not item:
+        if not item or item.lower() in ("all", "everything"):
             from sqlalchemy import delete
             await db.execute(delete(InventoryItem).where(InventoryItem.user_id == user_id))
-            return {"status": "success", "message": "Cleared inventory."}
+            return {"status": "success", "message": "Cleared all items from your shopping list and inventory."}
 
         stmt = select(InventoryItem).where(InventoryItem.user_id == user_id, InventoryItem.name.ilike(f"%{item}%"))
         inv = (await db.execute(stmt)).scalars().first()
         if inv:
+            item_name = inv.name
             await db.delete(inv)
-            return {"status": "success", "message": f"Removed '{inv.name}' from inventory"}
-        return {"status": "error", "message": f"Could not find inventory item '{item}'."}
-        
+            return {"status": "success", "message": f"Removed '{item_name}' from your shopping list."}
+        return {"status": "error", "message": f"Could not find shopping item '{item}' to remove."}
+
     return {"status": "error", "message": "Unknown action"}
 
 
@@ -2335,17 +3302,19 @@ async def _process_timeline(action: str, entities: dict, user_id: str, db: Async
     title = entities.get("title", entities.get("name", ""))
     
     if action == "create":
-        time_str = entities.get("time")
+        time_str = entities.get("time") or "06:00"
         date_str = entities.get("date") or entities.get("start_time")
-        if date_str and time_str:
+        if date_str:
             datetime_str = f"{date_str} {time_str}" if "T" not in str(date_str) else str(date_str)
-        elif date_str:
-            datetime_str = f"{date_str} 00:00:00" if "T" not in str(date_str) else str(date_str)
-        elif time_str:
-            today_str = datetime.utcnow().strftime("%Y-%m-%d")
-            datetime_str = f"{today_str} {time_str}"
         else:
-            datetime_str = None
+            zone = ZoneInfo("Asia/Kolkata")
+            now_local = datetime.now(zone)
+            target_date = now_local.date()
+            if now_local.hour >= 6:
+                target_date += timedelta(days=1)
+            target_local = datetime.combine(target_date, datetime.min.time().replace(hour=6, minute=0), tzinfo=zone)
+            dt_utc = target_local.astimezone(timezone.utc).replace(tzinfo=None)
+            datetime_str = dt_utc.strftime("%Y-%m-%d %H:%M:%S")
 
         dt = _safe_parse_dt(datetime_str) if datetime_str else datetime.utcnow()
         te_type = entities.get("type", "routine")
@@ -2690,3 +3659,70 @@ async def _process_memory(action: str, entities: dict, user_id: str, db: AsyncSe
         return {"status": "error", "message": "Could not find a matching memory to forget."}
         
     return {"status": "error", "message": f"Unsupported memory action: {action}"}
+
+
+async def _process_habit(action: str, entities: dict, user_id: str, db: AsyncSession) -> dict:
+    from models.database import Habit, TimelineEvent
+    title = (entities.get("title") or entities.get("name") or "").strip()
+    if action == "create":
+        if not title:
+            return {"status": "error", "message": "Please specify the habit name."}
+        time_str = entities.get("time") or "22:00"
+        freq = entities.get("frequency") or entities.get("recurrence_rule") or "daily"
+        days = entities.get("days")
+        habit = Habit(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            title=title.title(),
+            frequency=freq,
+            time=time_str,
+            days=days,
+            is_active=True,
+            reminders_enabled=True,
+            call_reminders=True,
+            reminder_channel="both",
+        )
+        db.add(habit)
+
+        # Also add a corresponding TimelineEvent routine
+        zone = ZoneInfo("Asia/Kolkata")
+        target_d = datetime.now(zone).date()
+        hr, mn = 22, 0
+        try:
+            p_time = time_str.split(":")
+            hr, mn = int(p_time[0]), int(p_time[1])
+        except Exception:
+            pass
+        dt_local = datetime.combine(target_d, datetime.min.time().replace(hour=hr, minute=mn), tzinfo=zone)
+        dt_utc = dt_local.astimezone(timezone.utc).replace(tzinfo=None)
+        te = TimelineEvent(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            title=habit.title,
+            type="routine",
+            recurrence=freq,
+            start_time=dt_utc,
+            reminders_enabled=True,
+            call_reminders=True,
+            reminder_channel="both",
+        )
+        db.add(te)
+
+        return {
+            "status": "success",
+            "message": f"Created habit '{habit.title}'",
+            "data": {"id": habit.id, "title": habit.title, "frequency": habit.frequency, "time": habit.time}
+        }
+    elif action == "delete":
+        stmt = select(Habit).where(Habit.user_id == user_id)
+        if entities.get("id"):
+            stmt = stmt.where(Habit.id == entities["id"])
+        elif title:
+            stmt = stmt.where(Habit.title.ilike(f"%{title}%"))
+        h = (await db.execute(stmt)).scalars().first()
+        if h:
+            await db.delete(h)
+            return {"status": "success", "message": f"Deleted habit '{h.title}'."}
+        return {"status": "error", "message": f"Could not find habit '{title}'."}
+    return {"status": "error", "message": "Unknown action"}
+

@@ -811,6 +811,7 @@ async def _save_contact_relationship(
     try:
         import re
         phone_clean = re.sub(r'[^\+0-9]', '', phone)
+        clean_digits = re.sub(r'\D', '', phone_clean)
 
         async with AsyncSessionLocal() as db:
             resolution = await RecordResolver.resolve_contact(db, user_id, contact_name, phone_clean)
@@ -818,22 +819,40 @@ async def _save_contact_relationship(
                 logger.info(f"[{_ts()}] [CHAT] [CONTACT] Conflict detected for '{contact_name}': {resolution.message}")
                 return False, resolution.message, resolution.suggested_name
 
-            if resolution.status == "exact_match":
+            if resolution.status == "exact_match" and not force_update:
                 return True, None, None
 
             from sqlalchemy import select
 
-            result = await db.execute(
-                select(Contact).where(
-                    Contact.user_id == user_id,
-                    Contact.name.ilike(f"{contact_name}")
-                )
-            )
-            existing = result.scalar_one_or_none()
+            stmt = select(Contact).where(Contact.user_id == user_id)
+            all_c = (await db.execute(stmt)).scalars().all()
+
+            existing = None
+            if force_update and resolution.metadata and resolution.metadata.get("conflict_type") == "number":
+                # User wants to override the existing contact that has this phone number
+                for c in all_c:
+                    c_dig = re.sub(r'\D', '', c.phone or '')
+                    if c_dig and (c_dig == clean_digits or (len(c_dig) >= 10 and len(clean_digits) >= 10 and c_dig[-10:] == clean_digits[-10:])):
+                        existing = c
+                        break
+            else:
+                # Match by name first
+                for c in all_c:
+                    if c.name.strip().lower() == contact_name.strip().lower():
+                        existing = c
+                        break
+                if not existing:
+                    # Match by phone
+                    for c in all_c:
+                        c_dig = re.sub(r'\D', '', c.phone or '')
+                        if c_dig and (c_dig == clean_digits or (len(c_dig) >= 10 and len(clean_digits) >= 10 and c_dig[-10:] == clean_digits[-10:])):
+                            existing = c
+                            break
 
             if existing:
+                existing.name = contact_name
                 existing.phone = phone_clean
-                logger.info(f"[{_ts()}] [CHAT] [PROACTIVE] Updated contact {contact_name} with phone {phone_clean[:4]}***")
+                logger.info(f"[{_ts()}] [CHAT] [PROACTIVE] Updated contact {contact_name} ({phone_clean[:4]}***)")
             else:
                 contact = Contact(
                     id=str(uuid.uuid4()),
@@ -843,7 +862,7 @@ async def _save_contact_relationship(
                     relationship_type="contact"
                 )
                 db.add(contact)
-                logger.info(f"[{_ts()}] [CHAT] [PROACTIVE] Created contact {contact_name} with phone {phone_clean[:4]}***")
+                logger.info(f"[{_ts()}] [CHAT] [PROACTIVE] Created contact {contact_name} ({phone_clean[:4]}***)")
 
             memory = Memory(
                 id=str(uuid.uuid4()),
@@ -857,6 +876,15 @@ async def _save_contact_relationship(
             db.add(memory)
 
             await db.commit()
+            try:
+                from api.websocket import manager
+                await manager.broadcast({
+                    "type": "contact_updated",
+                    "contact_name": contact_name,
+                    "phone": phone_clean,
+                }, target_user_id=user_id)
+            except Exception as b_err:
+                logger.warning(f"[{_ts()}] [CHAT] [CONTACT] WebSocket broadcast failed: {b_err}")
             return True, None, None
     except Exception as e:
         logger.warning(f"[{_ts()}] [CHAT] [PROACTIVE] Failed to save contact: {e}")
@@ -897,31 +925,193 @@ def _clear_pending_alias(user_id: str) -> None:
         pass
 
 
+def validate_phone_number(raw_num: str) -> tuple[bool, str, str]:
+    """Validates that a phone number has exactly 10 digits (ignoring country code +91 / 0 prefix).
+    Returns: (is_valid: bool, cleaned_digits_10: str, error_message: str)
+    """
+    if not raw_num:
+        return False, "", "No number provided."
+    digits = re.sub(r"\D", "", raw_num)
+    # Handle country codes: India +91 (12 digits) or trunk 0 (11 digits)
+    if digits.startswith("91") and len(digits) == 12:
+        digits = digits[2:]
+    elif digits.startswith("0") and len(digits) == 11:
+        digits = digits[1:]
+
+    if len(digits) == 10:
+        return True, digits, ""
+    else:
+        return False, digits, f"Incorrect number. A valid phone number must have exactly 10 digits (you gave {len(digits)} digits: '{raw_num.strip()}'). Please provide a valid 10-digit number."
+
+
+def format_phone_for_call(phone: str) -> str:
+    """Format phone number for dialing a normal phone call.
+    Adds India's country code (+91) before 10-digit numbers so dialing succeeds.
+    In WhatsApp call it is not needed.
+    """
+    if not phone:
+        return ""
+    digits = re.sub(r"\D", "", phone)
+    if digits.startswith("91") and len(digits) == 12:
+        return f"+{digits}"
+    elif digits.startswith("0") and len(digits) == 11:
+        return f"+91{digits[1:]}"
+    elif len(digits) == 10:
+        return f"+91{digits}"
+    elif phone.strip().startswith("+"):
+        return f"+{digits}"
+    return f"+91{digits}" if len(digits) >= 10 else phone.strip()
+
+
 def _set_pending_contact_conflict(
-    user_id: str, original_name: str, phone: str, suggested_name: str, intent_data: dict | None = None
+    user_id: str,
+    original_name: str,
+    phone: str,
+    suggested_name: str,
+    conflict_type: str = "name",
+    existing_name: str | None = None,
+    intent_data: dict | None = None,
 ) -> None:
-    _pending_contact_conflict[user_id] = {
+    data = {
         "original_name": original_name,
         "phone": phone,
         "suggested_name": suggested_name,
+        "conflict_type": conflict_type,
+        "existing_name": existing_name,
         "intent_data": intent_data,
-        "timestamp": datetime.utcnow(),
+        "timestamp": datetime.utcnow().isoformat(),
     }
-    logger.info(f"[{_ts()}] [CHAT] [CONTACT] Set pending contact conflict for {original_name} -> suggested '{suggested_name}'")
+    _pending_contact_conflict[user_id] = data
+    try:
+        os.makedirs("storage", exist_ok=True)
+        with open(f"storage/pending_conflict_{user_id}.json", "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception as e:
+        logger.warning(f"[{_ts()}] Failed to persist pending contact conflict: {e}")
+    logger.info(
+        f"[{_ts()}] [CHAT] [CONTACT] Set pending contact conflict ({conflict_type}) for "
+        f"{original_name} -> suggested '{suggested_name}'"
+    )
 
 
 def _get_pending_contact_conflict(user_id: str) -> dict | None:
     p = _pending_contact_conflict.get(user_id)
     if not p:
+        path = f"storage/pending_conflict_{user_id}.json"
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    p = json.load(f)
+                _pending_contact_conflict[user_id] = p
+            except Exception:
+                pass
+    if not p:
         return None
-    if (datetime.utcnow() - p["timestamp"]).total_seconds() > 300:
-        _pending_contact_conflict.pop(user_id, None)
-        return None
+    try:
+        ts = datetime.fromisoformat(p["timestamp"]) if isinstance(p["timestamp"], str) else p["timestamp"]
+        if (datetime.utcnow() - ts).total_seconds() > 600:
+            _clear_pending_contact_conflict(user_id)
+            return None
+    except Exception:
+        pass
     return p
 
 
 def _clear_pending_contact_conflict(user_id: str) -> None:
     _pending_contact_conflict.pop(user_id, None)
+    try:
+        path = f"storage/pending_conflict_{user_id}.json"
+        if os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+def _extract_contact_save_intent(text: str) -> tuple[str | None, str | None]:
+    """Extract contact name and phone number from diverse user phrasing:
+    - 9496466617 is the number of Roja / 9496466617 is Roja's number / 9496466617 is Roja number
+    - this is the number of Arya: 9496466617
+    - the number of Roja is 9496466617
+    - this is Roja's number 9496466617 / Roja's number is 9496466617 / Roja number is 9496466617
+    - save Roja's number as 9496466617 / save 9496466617 as Roja
+    - save 9496466617 as the number of Arya
+    - add contact Roja 9496466617
+    - roja's number is 830 (allows short numbers so validation can reject)
+    """
+    if not text:
+        return None, None
+    t = text.strip()
+    NUM = r"(\+?\d[\d\s\-().]{0,}\d|\d+)"
+
+    # Pattern 1: <number> is the number of <name> / <number> is <name>'s number / <number> is <name> number
+    m1 = re.search(
+        NUM + r"\s+(?:is|was)\s+(?:the\s+)?(?:number|phone|mobile|contact)(?:\s+(?:of|for)\s+|\s+is\s+|\s+)([a-zA-Z][\w\s]{0,30})",
+        t,
+        re.IGNORECASE,
+    )
+    if m1:
+        num = m1.group(1).strip()
+        name = _clean_contact_name(m1.group(2).strip().rstrip(".?!"))
+        return name, num
+
+    # Pattern 1b: <number> is (the number of) <name>
+    m1b = re.search(
+        NUM + r"\s+is\s+(?:the\s+number\s+of\s+)?([a-zA-Z][\w\s]{0,30})",
+        t,
+        re.IGNORECASE,
+    )
+    if m1b:
+        name_cand = m1b.group(2).strip().rstrip(".?!")
+        if not re.search(r"\b(my|your|his|her|its|here|there)\b", name_cand, re.IGNORECASE):
+            num = m1b.group(1).strip()
+            name = _clean_contact_name(name_cand)
+            return name, num
+
+    # Pattern 2: (this is / the) number of <name> is <number>
+    m2 = re.search(
+        r"(?:this\s+is\s+)?(?:the\s+)?(?:number|phone|mobile|contact)\s+(?:of|for)\s+([a-zA-Z][\w\s]{0,30}?)\s*(?:is|=|:)?\s*" + NUM,
+        t,
+        re.IGNORECASE,
+    )
+    if m2:
+        name = _clean_contact_name(m2.group(1).strip())
+        num = m2.group(2).strip()
+        return name, num
+
+    # Pattern 3: (this is) <name>'s number is <number> / <name> number is <number>
+    m3 = re.search(
+        r"(?:this\s+is\s+)?([a-zA-Z][\w\s]{0,30}?)(?:\'s|\s+)\s*(?:phone\s+)?(?:number|phone|mobile|contact)\s*(?:is|=|:)?\s*" + NUM,
+        t,
+        re.IGNORECASE,
+    )
+    if m3:
+        name = _clean_contact_name(m3.group(1).strip())
+        num = m3.group(2).strip()
+        return name, num
+
+    # Pattern 4: save <number> as (the number of) <name>
+    m4 = re.search(
+        r"(?:save|store|add|remember|keep)\s+" + NUM + r"\s+(?:as|for)\s+(?:the\s+number\s+of\s+)?([a-zA-Z][\w\s]{0,30})",
+        t,
+        re.IGNORECASE,
+    )
+    if m4:
+        num = m4.group(1).strip()
+        name = _clean_contact_name(m4.group(2).strip().rstrip(".?!"))
+        return name, num
+
+    # Pattern 5: save <name>'s number as <number> / save <name> <number> / save contact <name> <number>
+    m5 = re.search(
+        r"(?:save|store|add|remember|keep|update|change)\s+(?:contact\s+)?([a-zA-Z][\w\s]{0,30}?)(?:\'s)?\s+(?:number|phone|mobile|contact)?\s*(?:as|to|is|=|:)\s*" + NUM,
+        t,
+        re.IGNORECASE,
+    )
+    if m5:
+        name = _clean_contact_name(m5.group(1).strip())
+        num = m5.group(2).strip()
+        return name, num
+
+    return None, None
 
 
 _PHONE_RE = re.compile(r"([\+]?[0-9][0-9\s\-\.\(\)]{7,}[0-9])")
@@ -1148,6 +1338,8 @@ def _clean_contact_name(name) -> str | None:
     n = str(name).strip()
     n = _CHANNEL_SUFFIX_RE.sub("", n)
     n = re.sub(r"\s+", " ", n).strip(" .,'\"")
+    if n and n.islower():
+        n = n.title()
     return n or None
 
 
@@ -1172,8 +1364,11 @@ async def _resolve_pending_alias_with_phone(user_id: str, phone: str) -> tuple[d
         return None, conflict_msg
 
     # Inject the resolved phone into the saved action
+    # For normal phone calls, India country code +91 must be added; in WhatsApp call it is not needed.
     action = dict(intent_data.get("action") or {})
-    action["phone"] = phone
+    intent_type = intent_data.get("intent_type")
+    action_phone = format_phone_for_call(phone) if intent_type in ("make_call", "proactive_call") else phone
+    action["phone"] = action_phone
     intent_data["action"] = action
     if not intent_data.get("permissions_needed"):
         intent_data["permissions_needed"] = intent_data.get("permissions_needed") or []
@@ -1557,48 +1752,101 @@ async def _prepare_message_reply(request: Request, user: User, db: AsyncSession)
     is_proactive = proactive_intent and proactive_intent.get("is_proactive", False)
     module_action_result = None
 
-    # ── Check for pending contact conflict resolution (suggested name) ─────
+    # ── Check for pending contact conflict resolution (override or new name) ─────
     _conflict_pending = _get_pending_contact_conflict(user.id)
     if _conflict_pending:
         _reply_lower = raw_user_text.strip().lower()
         _sugg = _conflict_pending["suggested_name"]
-        _is_yes = _reply_lower in ("ok", "okay", "yes", "sure", "yep", "do that", "proceed", "fine", "yeah", "save as that", "save it", "correct", "proceed with that")
-        if _is_yes or _sugg.lower() in _reply_lower:
-            _final_name = _sugg
-            await _save_contact_relationship(user.id, _final_name, _conflict_pending["phone"], force_update=True)
+        _orig = _conflict_pending["original_name"]
+        _conflict_type = _conflict_pending.get("conflict_type", "name")
+        _conf_phone = _conflict_pending["phone"]
+
+        _is_yes = _reply_lower in (
+            "ok", "okay", "yes", "sure", "yep", "do that", "proceed", "fine", "yeah",
+            "save as that", "save it", "correct", "proceed with that", "update", "override",
+            "change", "yes please", "do it", "replace", "override it", "update it", "change it"
+        ) or any(_reply_lower.startswith(w) for w in ("update", "override", "change to", "replace"))
+
+        _is_no = _reply_lower in ("no", "cancel", "don't", "dont", "never mind", "stop", "keep it", "no need")
+
+        if _is_no:
+            _clear_pending_contact_conflict(user.id)
+            module_action_result = {"say": "Okay, kept your existing contact without any changes."}
+        elif _is_yes:
+            await _save_contact_relationship(user.id, _orig, _conf_phone, force_update=True)
             _p_intent = _conflict_pending.get("intent_data")
             _clear_pending_contact_conflict(user.id)
+            if _conflict_type == "number":
+                msg_txt = f"Updated number {_conf_phone} to '{_orig}' on your contacts page."
+            else:
+                msg_txt = f"Updated '{_orig}' with number {_conf_phone} on your contacts page."
             if _p_intent:
                 proactive_intent = dict(_p_intent)
                 proactive_intent["action"] = dict(proactive_intent.get("action") or {})
-                proactive_intent["action"]["phone"] = _conflict_pending["phone"]
-                proactive_intent["action"]["contact"] = _final_name
+                _p_type = proactive_intent.get("intent_type")
+                _call_phone = format_phone_for_call(_conf_phone) if _p_type in ("make_call", "proactive_call") else _conf_phone
+                proactive_intent["action"]["phone"] = _call_phone
+                proactive_intent["action"]["contact"] = _orig
                 is_proactive = True
-                module_action_result = {"say": f"Saved '{_final_name}' ({_conflict_pending['phone']}) to your contacts page. Proceeding now!"}
+                module_action_result = {"say": f"{msg_txt} Proceeding now!"}
             else:
-                module_action_result = {"say": f"Saved '{_final_name}' ({_conflict_pending['phone']}) to your contacts page."}
+                module_action_result = {"say": msg_txt}
+        elif _sugg.lower() in _reply_lower:
+            _final_name = _sugg
+            await _save_contact_relationship(user.id, _final_name, _conf_phone, force_update=True)
+            _p_intent = _conflict_pending.get("intent_data")
+            _clear_pending_contact_conflict(user.id)
+            module_action_result = {"say": f"Saved '{_final_name}' ({_conf_phone}) to your contacts page."}
         else:
-            # User gave a new custom name — strip conversational prefixes (e.g. "okay save it as Mom")
+            # User gave a new custom name — strip conversational prefixes (e.g. "okay save it as Mom" / "save it is Mom")
             _cleaned_name = re.sub(
-                r"^(?:okay|ok|yes|sure|yep|yeah|fine|please)?\s*(?:save\s+(?:it\s+)?as|call\s+(?:it|him|her)|name\s+(?:it\s+)?as|name\s+it|use)?\s*",
+                r"^(?:okay|ok|yes|sure|yep|yeah|fine|please)?\s*(?:save\s+(?:it\s+)?(?:as|is)|call\s+(?:it|him|her)|name\s+(?:it\s+)?(?:as|is)|name\s+it|use)?\s*",
                 "",
                 raw_user_text.strip(),
                 flags=re.IGNORECASE,
             ).strip().strip("'\"")
             _new_name = _cleaned_name or _sugg
             if _new_name and len(_new_name) <= 40:
-                await _save_contact_relationship(user.id, _new_name, _conflict_pending["phone"], force_update=True)
+                await _save_contact_relationship(user.id, _new_name, _conf_phone, force_update=True)
                 _p_intent = _conflict_pending.get("intent_data")
                 _clear_pending_contact_conflict(user.id)
                 if _p_intent:
                     proactive_intent = dict(_p_intent)
                     proactive_intent["action"] = dict(proactive_intent.get("action") or {})
-                    proactive_intent["action"]["phone"] = _conflict_pending["phone"]
+                    _p_type = proactive_intent.get("intent_type")
+                    _call_phone = format_phone_for_call(_conf_phone) if _p_type in ("make_call", "proactive_call") else _conf_phone
+                    proactive_intent["action"]["phone"] = _call_phone
                     proactive_intent["action"]["contact"] = _new_name
                     is_proactive = True
-                    module_action_result = {"say": f"Saved '{_new_name}' ({_conflict_pending['phone']}) to your contacts page. Proceeding now!"}
+                    module_action_result = {"say": f"Saved '{_new_name}' ({_conf_phone}) to your contacts page. Proceeding now!"}
                 else:
-                    module_action_result = {"say": f"Saved '{_new_name}' ({_conflict_pending['phone']}) to your contacts page."}
+                    module_action_result = {"say": f"Saved '{_new_name}' ({_conf_phone}) to your contacts page."}
+
+    # ── Fallback "save it as / save it is <name>" when conflict was in recent history ──
+    if not module_action_result and not _conflict_pending:
+        _save_as_m = re.match(
+            r"^(?:okay|ok|yes|sure|yep|yeah|fine|please)?\s*(?:save\s+(?:it\s+)?(?:as|is)|call\s+(?:it|him|her)|name\s+(?:it\s+)?(?:as|is)|name\s+it)\s+([a-zA-Z][\w\s]{0,35})$",
+            raw_user_text.strip(),
+            re.IGNORECASE,
+        )
+        if _save_as_m:
+            _cand_name = _clean_contact_name(_save_as_m.group(1).strip().strip("'\""))
+            _history_res = await db.execute(
+                select(Message)
+                .where(Message.conversation_id == conv_id)
+                .order_by(Message.created_at.desc())
+                .limit(4)
+            )
+            _past_msgs = _history_res.scalars().all()
+            _found_phone = None
+            for pm in _past_msgs:
+                pm_digits = re.findall(r"\b(\d{10})\b", pm.content or "")
+                if pm_digits:
+                    _found_phone = pm_digits[0]
+                    break
+            if _found_phone and _cand_name:
+                await _save_contact_relationship(user.id, _cand_name, _found_phone, force_update=True)
+                module_action_result = {"say": f"Saved '{_cand_name}' ({_found_phone}) to your contacts page."}
 
     # If we previously asked "what is <alias>'s phone number?" and the user's
     # reply contains a phone number, save the alias->number mapping and
@@ -1640,36 +1888,31 @@ async def _prepare_message_reply(request: Request, user: User, db: AsyncSession)
                         f"({_saved_phone[:4]}***) from follow-up referral"
                     )
 
-    # ── Explicit "save <name>'s number as <number>" ──────────────────────────
-    # A direct data instruction, not a comms intent: "save amma's number as
-    # 9876543210" / "amma's number is 9876543210". Persisting it here — before
-    # the LLM context is built — means the confirmation reply can already see
-    # the new contact in its memory block, so ROSE can say "saved" truthfully.
-    if not module_action_result and _phone:
-        _save_m = re.search(
-            r"(?:save|store|add|remember|note|keep)\s+([a-z][\w .'\-]{0,40}?)(?:'s)?\s+"
-            r"(?:number|phone|contact|mobile|no|cell)\b\s*(?:is|as|=|:)?\s*"
-            r"(\+?\d[\d\s\-().]{6,})",
-            raw_user_text,
-            re.IGNORECASE,
-        ) or re.search(
-            r"\b([a-z][\w .'\-]{0,40}?)(?:'s)?\s+(?:number|phone|mobile|cell)\s+is\s+"
-            r"(\+?\d[\d\s\-().]{6,})",
-            raw_user_text,
-            re.IGNORECASE,
-        )
-        if _save_m:
-            _save_name = _clean_contact_name(_save_m.group(1))
-            _save_num = _extract_phone(_save_m.group(2)) or _save_m.group(2).strip()
-            if _save_name and _save_num:
+    # ── Explicit contact number saving from chat ─────────────────────────────
+    # "9496466617 is the number of Roja", "this is the number of Arya: 9496466617",
+    # "save Roja's number as 9496466617", "save 9496466617 as Roja", etc.
+    if not module_action_result:
+        _save_name, _save_num = _extract_contact_save_intent(raw_user_text)
+        if _save_name and _save_num:
+            is_valid, clean_10, err_msg = validate_phone_number(_save_num)
+            if not is_valid:
+                module_action_result = {"say": err_msg}
+            else:
                 _saved_ok, _conflict_msg, _suggested = await _save_contact_relationship(
-                    user.id, str(_save_name), _save_num
+                    user.id, str(_save_name), clean_10
                 )
                 if not _saved_ok and _conflict_msg:
-                    _set_pending_contact_conflict(user.id, str(_save_name), _save_num, _suggested or f"{_save_name} 2")
+                    _conflict_type = "number" if "number (" in _conflict_msg.lower() else "name"
+                    _set_pending_contact_conflict(
+                        user.id,
+                        str(_save_name),
+                        clean_10,
+                        _suggested or f"{_save_name} 2",
+                        conflict_type=_conflict_type,
+                    )
                     module_action_result = {"say": _conflict_msg}
                 elif _saved_ok:
-                    module_action_result = {"say": f"Saved {_save_name} ({_save_num}) to your contacts page."}
+                    module_action_result = {"say": f"Saved {_save_name} ({clean_10}) to your contacts page."}
 
     # ── Email pending-alias: same "ask once, remember forever" pattern ─────────
     # When user replies with an email address after we asked for one, auto-save
@@ -1724,9 +1967,30 @@ async def _prepare_message_reply(request: Request, user: User, db: AsyncSession)
     intent_type = "CHAT"
     extracted_intent = "CHAT"
 
+    # ── Check for Traffic Analysis & Persistent Place Memory ────────────────
+    if not module_action_result and not domain_result and not is_proactive:
+        from core.services.traffic_service import handle_traffic_interaction
+        _loc_hint_m = re.search(r"\[Context\s*-\s*User Location:\s*([^\]]+)\]", user_content, re.IGNORECASE)
+        _loc_hint = _loc_hint_m.group(1).strip() if _loc_hint_m else (user.location or None)
+        _traffic_res = await handle_traffic_interaction(
+            text=raw_user_text,
+            user_id=user.id,
+            user_location_hint=_loc_hint,
+            db=db,
+        )
+        if _traffic_res:
+            intent_type = extracted_intent = "TRAFFIC_ANALYSIS"
+            module_action_result = {
+                "say": _traffic_res["message"],
+                "voice_say": _traffic_res["say"],
+                "action": _traffic_res.get("action"),
+                "details": _traffic_res,
+            }
+            logger.info(f"[{_ts()}] [CHAT] Traffic interaction fast-path: action={_traffic_res.get('action')}")
+
     # Serve simple domain-list questions from their owning tables before
     # semantic extraction can reuse stale conversation or memory text.
-    if not domain_result and not is_proactive:
+    if not module_action_result and not domain_result and not is_proactive:
         from app.intelligence.orchestrator import detect_read_query
         _authoritative_read = detect_read_query(raw_user_text)
         if _authoritative_read:
@@ -1736,7 +2000,24 @@ async def _prepare_message_reply(request: Request, user: User, db: AsyncSession)
             intent_type = extracted_intent = "MODULE_ACTION"
             _read_successes = domain_result.get("success", [])
             if _read_successes:
-                module_action_result = {"say": _format_module_reply(_read_successes[0])}
+                say_text = _format_module_reply(_read_successes[0])
+                if _read_successes[0].get("module") == "task" and _read_successes[0].get("action") == "read":
+                    try:
+                        _eq = await db.execute(
+                            select(EmailActionLog)
+                            .where(EmailActionLog.user_id == user.id)
+                            .order_by(EmailActionLog.created_at.desc())
+                            .limit(5)
+                        )
+                        _em_logs = _eq.scalars().all()
+                        if _em_logs:
+                            _em_notes = []
+                            for _em in _em_logs:
+                                _em_notes.append(f"📧 **{_em.subject}** (From: {_em.sender}) — {_em.action_summary}")
+                            say_text += "\n\n📩 **Incoming Email Work Requests:**\n" + "\n".join(_em_notes)
+                    except Exception as _em_err:
+                        logger.debug(f"[CHAT] failed to append email work info: {_em_err}")
+                module_action_result = {"say": say_text}
             logger.info(
                 f"[{_ts()}] [CHAT] authoritative read fast-path: "
                 f"module={_authoritative_read['module']}"
@@ -1982,6 +2263,16 @@ async def _prepare_message_reply(request: Request, user: User, db: AsyncSession)
         else:
             grounded_system = system_prompt + "\n\n[SYSTEM NOTICE: A live web search was attempted for this query but failed or returned no results. You MUST inform the user that you cannot retrieve real-time information right now. DO NOT guess or hallucinate the answer from your training data.]"
 
+    # Check for YouTube URL in user message
+    youtube_video_id = None
+    yt_m = re.search(
+        r"(?:https?:\/\/)?(?:www\.)?(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})",
+        raw_user_text,
+        re.IGNORECASE,
+    )
+    if yt_m:
+        youtube_video_id = yt_m.group(1)
+
     return {
         "user_msg": user_msg,
         "user_id": user.id,
@@ -2001,6 +2292,7 @@ async def _prepare_message_reply(request: Request, user: User, db: AsyncSession)
         "is_proactive": is_proactive,
         "proactive_intent": proactive_intent,
         "module_action_result": module_action_result,
+        "youtube_video_id": youtube_video_id,
         "changed_modules": sorted({
             str(item.get("module"))
             for item in (domain_result or {}).get("success", [])
@@ -2270,6 +2562,42 @@ def _format_module_reply(success: dict) -> str:
 
 
 def _format_multi_module_reply(successes: list[dict]) -> str:
+    if not successes:
+        return "Actions completed."
+
+    # Consolidated inventory shopping list reply
+    if all(s.get("module") == "inventory" and s.get("action") == "create" for s in successes):
+        items_desc = []
+        for s in successes:
+            d = s.get("data") or {}
+            name = d.get("name") or "item"
+            q = d.get("quantity_to_buy")
+            u = d.get("unit")
+            if q is not None:
+                q_str = f"{q:g}"
+                u_str = f" {u}" if u else ""
+                items_desc.append(f"'{name}' ({q_str}{u_str})")
+            elif d.get("quantity") is not None and d.get("quantity") > 0:
+                q_str = f"{d['quantity']:g}"
+                u_str = f" {u}" if u else ""
+                items_desc.append(f"'{name}' ({q_str}{u_str})")
+            else:
+                items_desc.append(f"'{name}'")
+        if len(items_desc) == 1:
+            return f"Added {items_desc[0]} to your shopping list."
+        elif len(items_desc) == 2:
+            return f"Added {items_desc[0]} and {items_desc[1]} to your shopping list."
+        elif len(items_desc) > 2:
+            return f"Added {', '.join(items_desc[:-1])}, and {items_desc[-1]} to your shopping list."
+
+    if all(s.get("module") == "inventory" and s.get("action") == "complete" for s in successes):
+        names = [(s.get("data") or {}).get("name") or "item" for s in successes]
+        names_str = [f"'{n}'" for n in names]
+        if len(names_str) == 2:
+            return f"Marked {names_str[0]} and {names_str[1]} as purchased in your inventory."
+        elif len(names_str) > 2:
+            return f"Marked {', '.join(names_str[:-1])}, and {names_str[-1]} as purchased in your inventory."
+
     messages = [s.get("message") for s in successes if s.get("message")]
     if not messages:
         return "Actions completed."
@@ -2299,6 +2627,18 @@ async def _generate_ai_response(ctx: dict) -> str:
     # ── Pure greetings: instant, no model call ─────────────────────────────
     if ctx.get("greeting_answer"):
         return ctx["greeting_answer"]
+
+    # ── YouTube URL in user message: analyze with local Ollama ─────────────
+    if ctx.get("youtube_video_id"):
+        from core.services.youtube_local_engine import analyze_youtube_video_for_chat
+        vid = ctx["youtube_video_id"]
+        try:
+            return await analyze_youtube_video_for_chat(
+                video_id=vid,
+                user_prompt=ctx["user_content"],
+            )
+        except Exception as e:
+            return f"Could not analyze YouTube video: {e}"
 
     # ── Handle Proactive/Dynamic Commands ─────────────────────────────────
     proactive_intent_data = ctx.get("proactive_intent")
@@ -2345,6 +2685,9 @@ async def _generate_ai_response(ctx: dict) -> str:
 
             if resolved_phone:
                 # Contact found - add phone to action
+                # For normal phone calls, India country code +91 must be added; in WhatsApp call it is not needed.
+                if intent_type in ("make_call", "proactive_call"):
+                    resolved_phone = format_phone_for_call(resolved_phone)
                 action["phone"] = resolved_phone
                 proactive_intent_data["action"] = action
 
@@ -2648,6 +2991,53 @@ async def _stream_reply_events(ctx: dict, user: User):
         })
         return
 
+    # ── YouTube URL in user message: analyze with local Ollama ─────────────
+    if ctx.get("youtube_video_id"):
+        from core.services.youtube_local_engine import analyze_youtube_video_for_chat
+        vid = ctx["youtube_video_id"]
+        yield _sse_event({"type": "token", "text": "Analyzing YouTube video with local Ollama...\n\n"})
+        try:
+            analysis_text = await analyze_youtube_video_for_chat(
+                video_id=vid,
+                user_prompt=ctx["user_content"],
+            )
+        except Exception as e:
+            analysis_text = f"Could not analyze YouTube video: {e}"
+
+        for chunk in _split_text_into_chunks(analysis_text):
+            yield _sse_event({"type": "token", "text": chunk})
+            text += chunk
+
+        ai_msg = Message(
+            id=str(uuid.uuid4()),
+            conversation_id=ctx["conv_id"],
+            role="assistant",
+            type="text",
+            content=text,
+        )
+        try:
+            from models.database import AsyncSessionLocal
+            async with AsyncSessionLocal() as db:
+                db.add(ai_msg)
+                conv_row = await db.get(type(ctx["conv"]), ctx["conv_id"])
+                if conv_row:
+                    conv_row.updated_at = datetime.utcnow()
+                await db.commit()
+        except Exception as e:
+            logger.warning(f"[CHAT] SSE persist error (youtube): {e}")
+
+        logger.info(f"[{_ts()}] [CHAT] ROSE (youtube analysis): {text[:120]}")
+        _safe_print(f"\n\033[92m[ROSE CHAT (YOUTUBE)]:\n{text}\033[0m\n")
+
+        yield _sse_event({
+            "type": "done",
+            "user_message": _msg_to_dict(ctx["user_msg"]),
+            "ai_message": _msg_to_dict(ai_msg),
+            "intent": "youtube_analysis",
+            "changed_modules": [],
+        })
+        return
+
     # ── Handle Proactive/Dynamic Commands ─────────────────────────────────
     proactive_intent_data = ctx.get("proactive_intent")
     is_proactive_cmd = ctx.get("is_proactive") and proactive_intent_data
@@ -2712,6 +3102,9 @@ async def _stream_reply_events(ctx: dict, user: User):
                 return
 
             if resolved_phone:
+                # For normal phone calls, India country code +91 must be added; in WhatsApp call it is not needed.
+                if intent_type in ("make_call", "proactive_call"):
+                    resolved_phone = format_phone_for_call(resolved_phone)
                 action["phone"] = resolved_phone
                 proactive_intent_data["action"] = action
 
@@ -2776,29 +3169,41 @@ async def _stream_reply_events(ctx: dict, user: User):
                         delay_sec = (proactive_intent_data.get("action", {}) or {}).get("delay_seconds")
                         sched_at = (proactive_intent_data.get("action", {}) or {}).get("scheduled_send_at")
                         
-                        if delay_sec:
+                        call_payload = {
+                            "type": "incoming_call",
+                            "title": "ROSE Voice Call",
+                            "call_type": "voice_call",
+                            "channel": "call",
+                            "auto_open_voice": False,
+                            "user_id": ctx.get("user_id"),
+                        }
+                        
+                        if delay_sec and int(delay_sec) > 0:
                             _when = datetime.now(_tz.utc) + _td(seconds=int(delay_sec))
+                            scheduler.schedule_call(
+                                job_id=f"proactive_call_{uuid.uuid4()}",
+                                trigger_time=_when,
+                                payload=call_payload,
+                            )
+                            logger.info(f"[{_ts()}] [CHAT] [PROACTIVE] Scheduled auto voice-call in {delay_sec}s for {_when}")
                         elif sched_at:
                             from datetime import datetime as _sd_dt
                             _when = _sd_dt.strptime(str(sched_at).replace("Z", ""), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=_tz.utc)
+                            scheduler.schedule_call(
+                                job_id=f"proactive_call_{uuid.uuid4()}",
+                                trigger_time=_when,
+                                payload=call_payload,
+                            )
+                            logger.info(f"[{_ts()}] [CHAT] [PROACTIVE] Scheduled auto voice-call for {_when}")
                         else:
-                            _when = datetime.now(_tz.utc) + _td(seconds=2)
-                            
-                        scheduler.schedule_call(
-                            job_id=f"proactive_call_{uuid.uuid4()}",
-                            trigger_time=_when,
-                            payload={
-                                "type": "incoming_call",
-                                "title": "ROSE Proactive Call",
-                                "call_type": "reminder",
-                                "channel": "call",
-                                "auto_open_voice": False,
-                                "user_id": ctx.get("user_id"),
-                            },
-                        )
-                        logger.info(f"[{_ts()}] [CHAT] [PROACTIVE] Scheduled auto voice-call for {_when}")
+                            # Immediate "call me now" -> broadcast incoming call right now!
+                            logger.info(f"[{_ts()}] [CHAT] [PROACTIVE] Broadcasting IMMEDIATE incoming voice call to user {ctx.get('user_id')}")
+                            await manager.broadcast(
+                                {"type": "incoming_call", "payload": call_payload},
+                                target_user_id=ctx.get("user_id"),
+                            )
                     except Exception as e:
-                        logger.warning(f"[{_ts()}] [CHAT] [PROACTIVE] Failed to schedule proactive call: {e}")
+                        logger.warning(f"[{_ts()}] [CHAT] [PROACTIVE] Failed to trigger proactive call: {e}")
 
                 # Tell the Flutter app to open the permission flow / show the
                 # proactive action card. The app then confirms OS permissions
@@ -3081,101 +3486,514 @@ async def _save_file(data: bytes, name: str) -> str:
         f.write(data)
     return f"/static/exports/{filename}"
 
+def _md_to_html_inline(text: str) -> str:
+    """Convert common inline markdown to ReportLab supported HTML tags."""
+    s = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+    s = re.sub(r"(?<!\*)\*([^*]+?)\*(?!\*)", r"<i>\1</i>", s)
+    s = re.sub(r"(?<!_)_([^_]+?)_(?!_)", r"<i>\1</i>", s)
+    s = re.sub(r"`([^`]+?)`", r'<font face="Courier" color="#be185d">\1</font>', s)
+    return s
+
+
+def _add_docx_markdown_runs(p, text: str):
+    tokens = re.split(r"(\*\*.*?\*\*|\*.*?\*|`.*?`)", text)
+    from docx.shared import Pt, RGBColor
+    for token in tokens:
+        if not token:
+            continue
+        if token.startswith("**") and token.endswith("**") and len(token) > 4:
+            run = p.add_run(token[2:-2])
+            run.bold = True
+        elif token.startswith("*") and token.endswith("*") and len(token) > 2:
+            run = p.add_run(token[1:-1])
+            run.italic = True
+        elif token.startswith("`") and token.endswith("`") and len(token) > 2:
+            run = p.add_run(token[1:-1])
+            run.font.name = "Consolas"
+            run.font.color.rgb = RGBColor(0xBE, 0x18, 0x5D)
+        else:
+            p.add_run(token)
+
+
+def _extract_title_from_content(content: str, default: str = "Notes & Summary") -> str:
+    if not content:
+        return default
+    for line in content.splitlines():
+        line = line.strip()
+        if line.startswith("# "):
+            return line[2:].strip()
+        if line.startswith("## "):
+            return line[3:].strip()
+    for line in content.splitlines():
+        line = line.strip()
+        if line and not line.startswith("```"):
+            clean = re.sub(r"[*_`#]", "", line).strip()
+            if clean and len(clean) > 3:
+                return clean[:60]
+    return default
+
+
 async def _export_pdf(msgs: list[Message], user: User) -> str:
     from reportlab.lib.pagesizes import A4
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, HRFlowable, Table, TableStyle
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import cm
     from reportlab.lib import colors
 
+    os.makedirs("static/exports", exist_ok=True)
     filename = f"rose_chat_{uuid.uuid4().hex[:8]}.pdf"
     path = f"static/exports/{filename}"
 
-    doc = SimpleDocTemplate(path, pagesize=A4)
+    doc = SimpleDocTemplate(
+        path,
+        pagesize=A4,
+        leftMargin=1.8*cm,
+        rightMargin=1.8*cm,
+        topMargin=1.8*cm,
+        bottomMargin=1.8*cm,
+    )
     styles = getSampleStyleSheet()
     story = []
 
-    title_style = ParagraphStyle("Title", parent=styles["Heading1"], fontSize=20, spaceAfter=20)
-    story.append(Paragraph("ROSE Chat Export", title_style))
-    story.append(Paragraph(f"Exported on {datetime.now().strftime('%B %d, %Y')}", styles["Normal"]))
-    story.append(Spacer(1, 0.5*cm))
+    is_single = len(msgs) == 1
+    doc_title = "ROSE AI — Chat Export"
 
-    user_style = ParagraphStyle("User", parent=styles["Normal"], leftIndent=20,
-                                 backColor=colors.HexColor("#EEF2FF"), spaceAfter=8, textColor=colors.HexColor("#3730A3"))
-    ai_style = ParagraphStyle("AI", parent=styles["Normal"], rightIndent=20,
-                               backColor=colors.HexColor("#FDF2F8"), spaceAfter=8, textColor=colors.HexColor("#9D174D"))
+    title_style = ParagraphStyle(
+        "DocTitle",
+        parent=styles["Heading1"],
+        fontName="Helvetica-Bold",
+        fontSize=18,
+        leading=22,
+        textColor=colors.HexColor("#0F172A"),
+        spaceAfter=4,
+    )
+    meta_style = ParagraphStyle(
+        "DocMeta",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=9,
+        leading=13,
+        textColor=colors.HexColor("#64748B"),
+        spaceAfter=10,
+    )
+    h1_style = ParagraphStyle(
+        "MdH1",
+        parent=styles["Heading1"],
+        fontName="Helvetica-Bold",
+        fontSize=14,
+        leading=18,
+        textColor=colors.HexColor("#0F172A"),
+        spaceBefore=10,
+        spaceAfter=4,
+    )
+    h2_style = ParagraphStyle(
+        "MdH2",
+        parent=styles["Heading2"],
+        fontName="Helvetica-Bold",
+        fontSize=12,
+        leading=16,
+        textColor=colors.HexColor("#E11D48"),
+        spaceBefore=8,
+        spaceAfter=4,
+    )
+    h3_style = ParagraphStyle(
+        "MdH3",
+        parent=styles["Heading3"],
+        fontName="Helvetica-Bold",
+        fontSize=11,
+        leading=15,
+        textColor=colors.HexColor("#334155"),
+        spaceBefore=6,
+        spaceAfter=3,
+    )
+    body_style = ParagraphStyle(
+        "MdBody",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=10,
+        leading=14.5,
+        textColor=colors.HexColor("#334155"),
+        spaceAfter=5,
+    )
+    bullet_style = ParagraphStyle(
+        "MdBullet",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=10,
+        leading=14,
+        leftIndent=15,
+        firstLineIndent=-10,
+        textColor=colors.HexColor("#1E293B"),
+        spaceAfter=3,
+    )
+    code_style = ParagraphStyle(
+        "MdCode",
+        parent=styles["Normal"],
+        fontName="Courier",
+        fontSize=8.5,
+        leading=11.5,
+        textColor=colors.HexColor("#1E293B"),
+        backColor=colors.HexColor("#F1F5F9"),
+        borderPadding=6,
+        spaceBefore=4,
+        spaceAfter=6,
+    )
+    table_header_style = ParagraphStyle(
+        "TableHeader",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=8.5,
+        leading=11,
+        textColor=colors.white,
+    )
+    table_cell_style = ParagraphStyle(
+        "TableCell",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=8,
+        leading=11,
+        textColor=colors.HexColor("#1E293B"),
+    )
+    sender_user = ParagraphStyle(
+        "SenderUser",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=10.5,
+        leading=14,
+        textColor=colors.HexColor("#2563EB"),
+        spaceBefore=8,
+        spaceAfter=4,
+    )
+    sender_ai = ParagraphStyle(
+        "SenderAI",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=10.5,
+        leading=14,
+        textColor=colors.HexColor("#E11D48"),
+        spaceBefore=8,
+        spaceAfter=4,
+    )
+
+    if not is_single:
+        story.append(Paragraph(doc_title, title_style))
+        story.append(Paragraph(f"Exported on {datetime.now().strftime('%B %d, %Y at %I:%M %p')}", meta_style))
+        story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#E11D48"), spaceAfter=12))
 
     for msg in msgs:
-        label = f"<b>{'You' if msg.role == 'user' else 'ROSE'}</b> ({msg.created_at.strftime('%H:%M')})<br/>"
-        content = msg.content.replace("<", "&lt;").replace(">", "&gt;")
-        style = user_style if msg.role == "user" else ai_style
-        story.append(Paragraph(label + content, style))
-        story.append(Spacer(1, 0.2*cm))
+        if not is_single:
+            time_str = msg.created_at.strftime("%I:%M %p") if msg.created_at else ""
+            speaker_label = f"{'You' if msg.role == 'user' else 'ROSE AI'} ({time_str})"
+            story.append(Paragraph(speaker_label, sender_user if msg.role == "user" else sender_ai))
+
+        raw_content = msg.content or ""
+        try:
+            from api.modules.email_assistant import _clean_unicode_for_pdf
+            raw_content = _clean_unicode_for_pdf(raw_content)
+        except Exception:
+            pass
+
+        in_code_block = False
+        code_lines = []
+
+        lines = raw_content.splitlines()
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            trimmed = line.strip()
+            if trimmed.startswith("```"):
+                if in_code_block:
+                    in_code_block = False
+                    story.append(Paragraph("<br/>".join(code_lines), code_style))
+                    code_lines = []
+                else:
+                    in_code_block = True
+                    code_lines = []
+                i += 1
+                continue
+            if in_code_block:
+                code_lines.append(line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+                i += 1
+                continue
+
+            if not trimmed:
+                story.append(Spacer(1, 0.15*cm))
+                i += 1
+                continue
+
+            # Markdown table support
+            if trimmed.startswith("|") and trimmed.endswith("|") and "|" in trimmed[1:-1]:
+                tlines = []
+                while i < len(lines) and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
+                    trow = lines[i].strip()
+                    stripped_sep = trow.replace("|", "").replace("-", "").replace(":", "").strip()
+                    if stripped_sep:
+                        cells = [c.strip() for c in trow.split("|")[1:-1]]
+                        tlines.append(cells)
+                    i += 1
+                if tlines:
+                    usable_w = A4[0] - 3.6*cm
+                    col_w = usable_w / max(len(r) for r in tlines)
+                    table_data = []
+                    for r_idx, row in enumerate(tlines):
+                        row_cells = []
+                        for cell in row:
+                            st = table_header_style if r_idx == 0 else table_cell_style
+                            row_cells.append(Paragraph(_md_to_html_inline(cell), st))
+                        table_data.append(row_cells)
+                    t_flowable = Table(table_data, colWidths=[col_w]*len(tlines[0]))
+                    t_flowable.setStyle(TableStyle([
+                        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#0284C7")),
+                        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+                        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                        ('TOPPADDING', (0, 0), (-1, -1), 4),
+                        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+                        ('LEFTPADDING', (0, 0), (-1, -1), 6),
+                        ('RIGHTPADDING', (0, 0), (-1, -1), 6),
+                        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                    ]))
+                    story.append(t_flowable)
+                    story.append(Spacer(1, 0.2*cm))
+                continue
+
+            if trimmed.startswith("# "):
+                story.append(Paragraph(_md_to_html_inline(trimmed[2:]), h1_style))
+            elif trimmed.startswith("## "):
+                story.append(Paragraph(_md_to_html_inline(trimmed[3:]), h2_style))
+            elif trimmed.startswith("### "):
+                story.append(Paragraph(_md_to_html_inline(trimmed[4:]), h3_style))
+            elif trimmed.startswith(("* ", "- ", "• ")):
+                bullet_text = trimmed[2:]
+                story.append(Paragraph(f"&bull; {_md_to_html_inline(bullet_text)}", bullet_style))
+            elif re.match(r"^\d+\.\s+", trimmed):
+                num_match = re.match(r"^(\d+\.)\s+(.+)$", trimmed)
+                if num_match:
+                    prefix = num_match.group(1)
+                    item_text = num_match.group(2)
+                    story.append(Paragraph(f"<b>{prefix}</b> {_md_to_html_inline(item_text)}", bullet_style))
+                else:
+                    story.append(Paragraph(_md_to_html_inline(trimmed), body_style))
+            else:
+                story.append(Paragraph(_md_to_html_inline(trimmed), body_style))
+            i += 1
+
+        if not is_single:
+            story.append(Spacer(1, 0.3*cm))
+            story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#E2E8F0"), spaceAfter=8))
 
     doc.build(story)
     return f"/static/exports/{filename}"
 
+
 async def _export_docx(msgs: list[Message], user: User) -> str:
     from docx import Document
-    from docx.shared import Pt, RGBColor
+    from docx.shared import Pt, RGBColor, Inches
 
+    os.makedirs("static/exports", exist_ok=True)
     filename = f"rose_chat_{uuid.uuid4().hex[:8]}.docx"
     path = f"static/exports/{filename}"
 
+    is_single = len(msgs) == 1
     doc = Document()
-    doc.add_heading("ROSE Chat Export", 0)
-    doc.add_paragraph(f"Exported on {datetime.now().strftime('%B %d, %Y')}")
-    doc.add_paragraph("")
+    if not is_single:
+        doc.add_heading("ROSE AI — Chat Export", 0)
+        meta_p = doc.add_paragraph(f"Exported on {datetime.now().strftime('%B %d, %Y at %I:%M %p')}")
+        meta_p.runs[0].font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+        meta_p.runs[0].font.size = Pt(9.5)
+        doc.add_paragraph("")
 
     for msg in msgs:
-        label = f"{'You' if msg.role == 'user' else 'ROSE'} ({msg.created_at.strftime('%H:%M')})"
-        p = doc.add_paragraph()
-        run = p.add_run(label + "\n")
-        run.bold = True
-        run.font.color.rgb = RGBColor(0x3B, 0x82, 0xF6) if msg.role == "user" else RGBColor(0x9B, 0x7F, 0xE8)
-        doc.add_paragraph(msg.content)
-        doc.add_paragraph("")
+        if not is_single:
+            speaker_p = doc.add_paragraph()
+            run = speaker_p.add_run(f"{'You' if msg.role == 'user' else 'ROSE AI'} ({msg.created_at.strftime('%I:%M %p')}):")
+            run.bold = True
+            run.font.size = Pt(11)
+            run.font.color.rgb = RGBColor(0x25, 0x63, 0xEB) if msg.role == "user" else RGBColor(0xE1, 0x1D, 0x48)
+
+        raw_content = msg.content or ""
+        try:
+            from api.modules.email_assistant import _clean_latex_math
+            raw_content = _clean_latex_math(raw_content)
+        except Exception:
+            pass
+
+        in_code_block = False
+        code_lines = []
+
+        for line in raw_content.splitlines():
+            trimmed = line.strip()
+            if trimmed.startswith("```"):
+                if in_code_block:
+                    in_code_block = False
+                    p = doc.add_paragraph("\n".join(code_lines))
+                    p.paragraph_format.left_indent = Inches(0.3)
+                    for r in p.runs:
+                        r.font.name = "Consolas"
+                        r.font.size = Pt(9)
+                        r.font.color.rgb = RGBColor(0x1E, 0x29, 0x3B)
+                    code_lines = []
+                else:
+                    in_code_block = True
+                    code_lines = []
+                continue
+            if in_code_block:
+                code_lines.append(line)
+                continue
+
+            if not trimmed:
+                continue
+
+            if trimmed.startswith("# "):
+                doc.add_heading(trimmed[2:], level=1)
+            elif trimmed.startswith("## "):
+                doc.add_heading(trimmed[3:], level=2)
+            elif trimmed.startswith("### "):
+                doc.add_heading(trimmed[4:], level=3)
+            elif trimmed.startswith(("* ", "- ", "• ")):
+                p = doc.add_paragraph(style="List Bullet")
+                _add_docx_markdown_runs(p, trimmed[2:])
+            elif re.match(r"^\d+\.\s+", trimmed):
+                num_match = re.match(r"^\d+\.\s+(.+)$", trimmed)
+                p = doc.add_paragraph(style="List Number")
+                _add_docx_markdown_runs(p, num_match.group(1) if num_match else trimmed)
+            else:
+                p = doc.add_paragraph()
+                _add_docx_markdown_runs(p, trimmed)
+
+        if not is_single:
+            doc.add_paragraph("")
 
     doc.save(path)
     return f"/static/exports/{filename}"
 
+
 async def _export_pptx(msgs: list[Message], user: User) -> str:
     from pptx import Presentation
     from pptx.util import Inches, Pt
+    from pptx.dml.color import RGBColor
 
+    os.makedirs("static/exports", exist_ok=True)
     filename = f"rose_chat_{uuid.uuid4().hex[:8]}.pptx"
     path = f"static/exports/{filename}"
 
     prs = Presentation()
-    slide_layout = prs.slide_layouts[1]
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank_layout = prs.slide_layouts[6]
+
+    is_single = len(msgs) == 1
 
     # Title slide
-    slide = prs.slides.add_slide(prs.slide_layouts[0])
-    if getattr(slide.shapes, "title", None):
-        slide.shapes.title.text = "ROSE Chat Export"  # type: ignore
-    if len(slide.placeholders) > 1:
-        ph = slide.placeholders[1]
-        if hasattr(ph, "text"):
-            ph.text = datetime.now().strftime("%B %d, %Y")  # type: ignore
+    title_slide = prs.slides.add_slide(blank_layout)
+    tb = title_slide.shapes.add_textbox(Inches(1.2), Inches(2.0), Inches(10.9), Inches(3.5))
+    tf = tb.text_frame
+    tf.word_wrap = True
+    p1 = tf.paragraphs[0]
 
-    # Message slides (group 3 messages per slide)
-    for i in range(0, len(msgs), 3):
-        slide = prs.slides.add_slide(slide_layout)
-        if getattr(slide.shapes, "title", None):
-            slide.shapes.title.text = f"Messages {i+1}–{min(i+3, len(msgs))}"  # type: ignore
-        content = slide.placeholders[1] if len(slide.placeholders) > 1 else None
-        tf = getattr(content, "text_frame", None)
-        if tf:
-            tf.clear()
-            for msg in msgs[i:i+3]:
-                para = tf.add_paragraph()
-                label_run = para.add_run()
-                label_run.text = f"{'You' if msg.role == 'user' else 'ROSE'}: "
-                label_run.font.bold = True
-                label_run.font.size = Pt(11)
-                content_run = para.add_run()
-                content_run.text = msg.content[:300]
-                content_run.font.size = Pt(10)
+    if is_single:
+        main_title = _extract_title_from_content(msgs[0].content, default="Notes & Summary")
+        p1.text = main_title
+        p1.font.bold = True
+        p1.font.size = Pt(36)
+        p1.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+
+        p2 = tf.add_paragraph()
+        p2.text = "Comprehensive Notes & Key Takeaways"
+        p2.font.size = Pt(16)
+        p2.font.color.rgb = RGBColor(0x02, 0x84, 0xC7)
+    else:
+        p1.text = "ROSE AI — Chat Export"
+        p1.font.bold = True
+        p1.font.size = Pt(36)
+        p1.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+
+        p2 = tf.add_paragraph()
+        p2.text = f"Generated by ROSE AI • {datetime.now().strftime('%B %d, %Y')}"
+        p2.font.size = Pt(16)
+        p2.font.color.rgb = RGBColor(0xE1, 0x1D, 0x48)
+
+    if is_single:
+        # Single message: parse into structured section slides
+        msg = msgs[0]
+        sections = []
+        current_title = "Summary & Key Points"
+        current_bullets = []
+
+        for line in msg.content.splitlines():
+            trimmed = line.strip()
+            if not trimmed:
+                continue
+            if trimmed.startswith("# ") or trimmed.startswith("## ") or trimmed.startswith("### "):
+                if current_bullets:
+                    sections.append((current_title, current_bullets))
+                    current_bullets = []
+                current_title = trimmed.lstrip("#").strip()
+            else:
+                clean_l = re.sub(r"^\s*[-*•\d.]+\s*", "", trimmed)
+                clean_l = re.sub(r"\*\*(.+?)\*\*", r"\1", clean_l)
+                clean_l = re.sub(r"\*(.+?)\*", r"\1", clean_l)
+                clean_l = re.sub(r"`(.+?)`", r"\1", clean_l)
+                if clean_l and not clean_l.startswith("```"):
+                    current_bullets.append(clean_l)
+
+        if current_bullets:
+            sections.append((current_title, current_bullets))
+
+        for sec_title, bullets in sections:
+            slide = prs.slides.add_slide(blank_layout)
+            tb_title = slide.shapes.add_textbox(Inches(1.0), Inches(0.8), Inches(11.3), Inches(1.2))
+            tf_t = tb_title.text_frame
+            p_t = tf_t.paragraphs[0]
+            p_t.text = sec_title
+            p_t.font.bold = True
+            p_t.font.size = Pt(26)
+            p_t.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+
+            tb_body = slide.shapes.add_textbox(Inches(1.0), Inches(2.0), Inches(11.3), Inches(4.8))
+            tf_b = tb_body.text_frame
+            tf_b.word_wrap = True
+
+            first = True
+            for b in bullets:
+                p_b = tf_b.paragraphs[0] if first else tf_b.add_paragraph()
+                first = False
+                p_b.text = f"• {b}"
+                p_b.font.size = Pt(16)
+                p_b.font.color.rgb = RGBColor(0x33, 0x41, 0x55)
+                p_b.space_after = Pt(10)
+    else:
+        # Multi-message conversation: 2 messages per slide with clean speech cards
+        for i in range(0, len(msgs), 2):
+            slide = prs.slides.add_slide(blank_layout)
+            tb_title = slide.shapes.add_textbox(Inches(1.0), Inches(0.6), Inches(11.3), Inches(1.0))
+            tf_t = tb_title.text_frame
+            p_t = tf_t.paragraphs[0]
+            p_t.text = f"Conversation Turn {i//2 + 1}"
+            p_t.font.bold = True
+            p_t.font.size = Pt(24)
+            p_t.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+
+            tb_body = slide.shapes.add_textbox(Inches(1.0), Inches(1.8), Inches(11.3), Inches(5.0))
+            tf_b = tb_body.text_frame
+            tf_b.word_wrap = True
+
+            first = True
+            for msg in msgs[i:i+2]:
+                role_label = 'You' if msg.role == 'user' else 'ROSE AI'
+                p_r = tf_b.paragraphs[0] if first else tf_b.add_paragraph()
+                first = False
+                p_r.text = f"{role_label} ({msg.created_at.strftime('%I:%M %p')}):"
+                p_r.font.bold = True
+                p_r.font.size = Pt(15)
+                p_r.font.color.rgb = RGBColor(0x25, 0x63, 0xEB) if msg.role == 'user' else RGBColor(0xE1, 0x1D, 0x48)
+
+                p_c = tf_b.add_paragraph()
+                p_c.text = msg.content
+                p_c.font.size = Pt(13)
+                p_c.font.color.rgb = RGBColor(0x33, 0x41, 0x55)
+                p_c.space_after = Pt(16)
 
     prs.save(path)
     return f"/static/exports/{filename}"

@@ -59,7 +59,12 @@ class EmailActionLogItem {
   });
 
   bool get isPendingApproval =>
-      status.toLowerCase() == 'pending approval';
+      status.toLowerCase() == 'pending approval' ||
+      (status.toLowerCase() != 'executed' &&
+       status.toLowerCase() != 'completed' &&
+       status.toLowerCase() != 'dismissed' &&
+       (isWorkDeliverable || category.toLowerCase() == 'action item') &&
+       !hasDeliverable);
 
   bool get isExecuted =>
       status.toLowerCase() == 'executed' || status.toLowerCase() == 'completed';
@@ -72,11 +77,15 @@ class EmailActionLogItem {
   String? get dueDate => extractedData?['due_date'] as String?;
   String? get priority => extractedData?['priority'] as String?;
   double? get amount => (extractedData?['amount'] as num?)?.toDouble();
-  String? get pdfUrl => extractedData?['pdf_url'] as String?;
-  bool get hasPdf => pdfUrl != null && pdfUrl!.isNotEmpty;
+  String? get deliverableUrl => (extractedData?['deliverable_url'] ?? extractedData?['pdf_url']) as String?;
+  String get deliverableType => (extractedData?['deliverable_type'] ?? 'pdf') as String;
+  String? get pdfUrl => deliverableUrl;
+  bool get hasDeliverable => deliverableUrl != null && deliverableUrl!.isNotEmpty;
+  bool get hasPdf => hasDeliverable;
   String? get deliverableTitle =>
-      extractedData?['deliverable_title'] as String? ?? taskTitle;
+      extractedData?['deliverable_title'] as String? ?? taskTitle ?? subject;
   bool get isWorkDeliverable =>
+      hasDeliverable ||
       extractedData?['is_work_deliverable'] == true ||
       (draftReply != null && draftReply!.length > 150);
 

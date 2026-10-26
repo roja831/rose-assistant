@@ -27,10 +27,10 @@ class TaskScheduler:
     def cancel_entity_jobs(self, module: str, item_id: str):
         """Cancel all scheduled jobs matching a specific module and entity ID."""
         prefix = f"{module}_{item_id}_"
-        exact = f"{module}_{item_id}"
+        prefix_loose = f"{module}_{item_id}"
         removed = 0
         for job in list(self.scheduler.get_jobs()):
-            if job.id.startswith(prefix) or job.id == exact:
+            if job.id.startswith(prefix) or job.id == prefix_loose or job.id.startswith(f"{prefix_loose}_"):
                 self.scheduler.remove_job(job.id)
                 removed += 1
         if removed:
@@ -102,6 +102,35 @@ class TaskScheduler:
                 if not t or t.status in ("completed", "cancelled", "done"):
                     logger.info(f"[REVALIDATION] Task {item_id} is completed or deleted. Skipping reminder.")
                     return False
+                if getattr(t, "is_recurring", False):
+                    today_str = datetime.now().strftime("%Y-%m-%d")
+                    if today_str in (t.completed_occurrences or []):
+                        logger.info(f"[REVALIDATION] Recurring task {t.title} already completed for today ({today_str}). Skipping reminder.")
+                        return False
+                    if today_str in (t.skipped_occurrences or []):
+                        logger.info(f"[REVALIDATION] Recurring task {t.title} skipped for today ({today_str}). Skipping reminder.")
+                        return False
+
+            # 1b. Habit check
+            elif "habit" in p_type:
+                from models.database import Habit
+                h = await sess.get(Habit, item_id)
+                if not h or not getattr(h, "is_active", True) or not getattr(h, "reminders_enabled", True):
+                    logger.info(f"[REVALIDATION] Habit {item_id} is disabled, inactive, or deleted. Skipping reminder.")
+                    return False
+                today_str = datetime.now().strftime("%Y-%m-%d")
+                if today_str in (h.skipped_dates or []):
+                    logger.info(f"[REVALIDATION] Habit {h.title} skipped for today ({today_str}). Skipping reminder.")
+                    return False
+                if today_str in (h.completed_dates or []):
+                    logger.info(f"[REVALIDATION] Habit {h.title} already completed today ({today_str}). Skipping reminder.")
+                    return False
+                if h.days:
+                    today_day = datetime.now().strftime("%A").lower()
+                    scheduled = [d.strip().lower() for d in h.days.split(",")]
+                    if not any(d in today_day or today_day.startswith(d[:3]) for d in scheduled):
+                        logger.info(f"[REVALIDATION] Habit {h.title} not scheduled for today ({today_day}). Skipping reminder.")
+                        return False
 
             # 2. Bill check
             elif "bill" in p_type:
@@ -119,9 +148,41 @@ class TaskScheduler:
 
             # 4. Medication check
             elif "med" in p_type:
-                m = await sess.get(Medication, item_id)
-                if not m or not m.notifications_enabled:
-                    logger.info(f"[REVALIDATION] Medication {item_id} is disabled or deleted. Skipping reminder.")
+                from models.database import MedicationLog
+                from app.intelligence.medication_schedule import is_medication_due_on
+                from sqlalchemy import select
+                raw_id = item_id.split("_")[0] if "_" in item_id and len(item_id) > 36 else item_id
+                sched_suffix = item_id.split("_")[1] if "_" in item_id and len(item_id) > 36 else None
+                sched_t = f"{sched_suffix[:2]}:{sched_suffix[2:]}" if sched_suffix and len(sched_suffix) == 4 else None
+
+                m = await sess.get(Medication, raw_id)
+                if not m or not getattr(m, "notifications_enabled", True) or not getattr(m, "is_active", True):
+                    logger.info(f"[REVALIDATION] Medication {item_id} is disabled, inactive, or deleted. Skipping reminder.")
+                    return False
+
+                today_local = datetime.now().date()
+                if not is_medication_due_on(m, today_local):
+                    logger.info(f"[REVALIDATION] Medication {m.name} ({item_id}) is not due today ({today_local}, days={m.days}, rule={m.recurrence_rule}). Skipping reminder.")
+                    return False
+
+                # Check if dose for today was already taken
+                today_start = datetime(today_local.year, today_local.month, today_local.day, 0, 0, 0)
+                if sched_t:
+                    log_stmt = select(MedicationLog).where(
+                        MedicationLog.medication_id == raw_id,
+                        MedicationLog.status == "taken",
+                        MedicationLog.scheduled_time == sched_t,
+                        MedicationLog.taken_at >= today_start,
+                    )
+                else:
+                    log_stmt = select(MedicationLog).where(
+                        MedicationLog.medication_id == raw_id,
+                        MedicationLog.status == "taken",
+                        MedicationLog.taken_at >= today_start,
+                    )
+                log_res = await sess.execute(log_stmt)
+                if log_res.scalars().first():
+                    logger.info(f"[REVALIDATION] Medication {m.name} ({item_id}) dose {sched_t or 'all'} already taken today. Skipping reminder.")
                     return False
 
             return True
@@ -183,13 +244,15 @@ class TaskScheduler:
                     payload["item_id"] = payload[k]
                     break
 
-        # Determine call_type: scheduled alarms/reminders MUST be "reminder" or "check_in", NEVER "voice_call"
+        # Determine call_type: preserve voice_call for proactive/user-requested calls
         call_type = payload.get("call_type")
-        if not call_type or call_type == "voice_call":
+        if not call_type:
             p_type = str(payload.get("type", ""))
             title_lower = str(payload.get("title", "")).lower()
             if payload.get("briefing") is True or "briefing" in title_lower or "check-in" in title_lower or "checkin" in p_type:
                 call_type = "check_in"
+            elif "voice" in title_lower or "proactive" in title_lower:
+                call_type = "voice_call"
             else:
                 call_type = "reminder"
         payload["call_type"] = call_type
@@ -266,8 +329,20 @@ class TaskScheduler:
         if not user_id or not trigger_time:
             return
 
-        channel = reminder_channel if reminder_channel else ("both" if call_reminders else "notification")
-        if not reminders_enabled or channel == "none":
+        channel = reminder_channel
+        if not channel:
+            if reminders_enabled and call_reminders:
+                channel = "both"
+            elif reminders_enabled:
+                channel = "notification"
+            elif call_reminders:
+                channel = "call"
+            else:
+                channel = "none"
+
+        if channel == "none":
+            return
+        if not reminders_enabled and not call_reminders and channel != "call":
             return
 
         # Normalize trigger_time to UTC
@@ -414,8 +489,17 @@ class TaskScheduler:
         if not user_id:
             return
 
-        channel = reminder_channel if reminder_channel else ("both" if call_reminders else "notification")
-        if not reminders_enabled or channel == "none":
+        channel = reminder_channel
+        if not channel:
+            if reminders_enabled and call_reminders:
+                channel = "both"
+            elif reminders_enabled:
+                channel = "notification"
+            elif call_reminders:
+                channel = "call"
+            else:
+                channel = "none"
+        if channel == "none":
             return
 
         # Parse string time e.g. "09:00"
@@ -476,6 +560,61 @@ class TaskScheduler:
                     "channel": "call",
                 },
             )
+
+    def schedule_habit_reminders(
+        self,
+        habit_id: str,
+        title: str,
+        time_str: str,
+        days: str | None = None,
+        user_id: str | None = None,
+        reminders_enabled: bool = True,
+        call_reminders: bool = True,
+        reminder_minutes: int = 5,
+        reminder_channel: str | None = None,
+    ):
+        """Schedule daily or recurring cron reminder for a Habit."""
+        self.cancel_entity_jobs("habit", habit_id)
+        if not user_id or not time_str or not reminders_enabled:
+            return
+
+        from app.intelligence.temporal_parser import normalize_time
+        norm_t = normalize_time(time_str)
+        if not norm_t:
+            return
+        try:
+            hour, minute = map(int, norm_t.split(":"))
+        except Exception:
+            return
+
+        # Lead time offset
+        trigger_dt = datetime(2000, 1, 1, hour, minute) - timedelta(minutes=max(0, reminder_minutes))
+        cron_hr, cron_mn = trigger_dt.hour, trigger_dt.minute
+
+        channel = reminder_channel
+        if not channel:
+            if reminders_enabled and call_reminders:
+                channel = "both"
+            elif reminders_enabled:
+                channel = "notification"
+            elif call_reminders:
+                channel = "call"
+            else:
+                channel = "none"
+
+        job_id = f"habit_{habit_id}"
+        payload = {
+            "type": "habit_reminder",
+            "item_id": habit_id,
+            "habit_id": habit_id,
+            "title": f"Habit reminder: {title}",
+            "time": norm_t,
+            "days": days,
+            "user_id": user_id,
+            "channel": channel,
+            "call_type": "reminder",
+        }
+        self.schedule_cron(job_id=job_id, hour=cron_hr, minute=cron_mn, payload=payload)
 
 # Singleton instance
 scheduler = TaskScheduler()

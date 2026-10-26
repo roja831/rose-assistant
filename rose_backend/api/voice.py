@@ -15,7 +15,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, func, or_, and_
 from loguru import logger
 
 from models.database import get_db, User, Conversation, Message
@@ -185,6 +185,8 @@ async def start_call_prep(
     logger.info(f"[VOICE CALL] User {user.username} clicked call button - starting AI thinking")
 
     # Fresh per-call context: drop any history/prompt cached from a previous call.
+    from core.llm.provider_router import reset_provider_health
+    reset_provider_health()
     clear_session(req.conversation_id)
 
     system_prompt = await build_system_prompt(user, db)
@@ -591,6 +593,23 @@ async def stream_message(
     logger.info(f"[VOICE CALL] USER (stream): {req.text}")
     print(f"\n\033[96m[USER VOICE]: {req.text}\033[0m\n")
 
+    # ── Instant Traffic Analysis & Persistent Place Memory in Voice ──
+    from core.services.traffic_service import handle_traffic_interaction
+    traffic_res = await handle_traffic_interaction(
+        text=req.text,
+        user_id=user.id,
+        user_location_hint=user.location,
+        db=db,
+    )
+    if traffic_res:
+        voice_reply = traffic_res["say"]
+        append_turn(req.conversation_id, "user", req.text)
+        append_turn(req.conversation_id, "assistant", voice_reply)
+        async def _traffic_gen():
+            yield _sse({"type": "token", "text": voice_reply})
+            yield _sse({"type": "done", "text": voice_reply})
+        return StreamingResponse(_traffic_gen(), media_type="text/event-stream", headers=_sse_headers())
+
     await _seed_history_if_needed(db, req.conversation_id)
     system_instruction = await _voice_system_prompt(user, db, req.conversation_id, req.text)
     history = get_history(req.conversation_id, limit=20)
@@ -701,6 +720,23 @@ async def stream_voice_turn(
         text = final_text
         logger.info(f"\n========================================\n[USER MESSAGE (VOICE CALL)]: {text}\n========================================\n")
 
+        # ── Instant Traffic Analysis & Persistent Place Memory in Voice Call ──
+        from core.services.traffic_service import handle_traffic_interaction
+        traffic_res = await handle_traffic_interaction(
+            text=text,
+            user_id=user.id,
+            user_location_hint=user.location,
+            db=db,
+        )
+        if traffic_res:
+            voice_reply = traffic_res["say"]
+            logger.info(f"\n========================================\n[AI RESPONSE (VOICE CALL TRAFFIC)]: {voice_reply}\n========================================\n")
+            append_turn(req.conversation_id, "user", text)
+            append_turn(req.conversation_id, "assistant", voice_reply)
+            yield _sse({"type": "token", "text": voice_reply})
+            yield _sse({"type": "done", "text": voice_reply})
+            return
+
         # ── Instant authoritative READ query (e.g. "what are my medications?") ──
         from app.intelligence.orchestrator import detect_read_query, detect_write_command
         from core.services.domain_services import process_actions
@@ -784,6 +820,20 @@ async def voice_message(
     import json
 
     logger.info(f"[{_ts()}] [VOICE] [message] USER ({user.username}): {req.text}")
+
+    # ── Instant Traffic Analysis & Persistent Place Memory in Voice ──
+    from core.services.traffic_service import handle_traffic_interaction
+    traffic_res = await handle_traffic_interaction(
+        text=req.text,
+        user_id=user.id,
+        user_location_hint=user.location,
+        db=db,
+    )
+    if traffic_res:
+        voice_reply = traffic_res["say"]
+        append_turn(req.conversation_id, "user", req.text)
+        append_turn(req.conversation_id, "assistant", voice_reply)
+        return {"response": voice_reply}
 
     # ── Instant authoritative READ query in voice message ──
     from app.intelligence.orchestrator import detect_read_query, detect_write_command
@@ -1151,11 +1201,14 @@ async def get_call_checklist(
     )
 
     now = _dt.utcnow()
+    now_local = _dt.now()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_end = today_start + _td(days=1)
+    today_local = now_local.date()
     items = []
 
     if call_type == "check_in":
-        # 1. Medications: pending for today (not already logged as 'taken' today)
+        # 1. Medications: ONLY today's uncompleted dose (strictly today's date, never tomorrow's)
         meds_stmt = select(Medication).where(
             Medication.user_id == user.id,
             Medication.notifications_enabled == True,
@@ -1166,17 +1219,32 @@ async def get_call_checklist(
             MedicationLog.user_id == user.id,
             MedicationLog.status == "taken",
             MedicationLog.taken_at >= today_start,
+            MedicationLog.taken_at < today_end,
         )
         taken_med_ids = set((await db.execute(log_stmt)).scalars().all())
 
+        from app.intelligence.medication_schedule import is_medication_due_on
         for m in meds:
-            if m.id not in taken_med_ids:
+            # Only show if due TODAY — never show tomorrow's or future medications
+            if m.id not in taken_med_ids and is_medication_due_on(m, today_local):
+                sub_parts = []
+                if getattr(m, "strength", None):
+                    sub_parts.append(m.strength)
+                if getattr(m, "dose_quantity", None) and getattr(m, "dose_unit", None):
+                    sub_parts.append(f"{m.dose_quantity} {m.dose_unit}")
+                elif m.dosage:
+                    sub_parts.append(m.dosage)
+                if getattr(m, "route", None):
+                    sub_parts.append(m.route)
+                if getattr(m, "food_instruction", None):
+                    sub_parts.append(m.food_instruction)
+                sub_parts.append(f"scheduled at {m.time}")
                 items.append({
                     "id": m.id,
                     "source": "medication",
                     "category": "Medication",
                     "title": m.name,
-                    "subtitle": f"{m.dosage} - scheduled at {m.time}",
+                    "subtitle": " • ".join(sub_parts),
                     "completed": False,
                 })
 
@@ -1219,13 +1287,13 @@ async def get_call_checklist(
                 "completed": False,
             })
 
-        # 4. Birthday / Event / Date Reminders: within two days (<= 2 days)
-        event_cutoff = now + _td(days=2)
+        # 4. Calendar Events / Birthdays — STRICTLY today only (never tomorrow or future events)
         events_stmt = select(CalendarEvent).where(
             CalendarEvent.user_id == user.id,
             CalendarEvent.status != "cancelled",
             CalendarEvent.status != "completed",
-            CalendarEvent.date <= event_cutoff,
+            CalendarEvent.date >= today_start,
+            CalendarEvent.date < today_end,
         ).order_by(CalendarEvent.date.asc())
         events = (await db.execute(events_stmt)).scalars().all()
 
@@ -1242,12 +1310,12 @@ async def get_call_checklist(
                 "completed": False,
             })
 
-        # 5. Other Active Reminders (today or overdue)
-        rem_cutoff = now + _td(days=1)
+        # 5. Reminders — STRICTLY today only (never tomorrow's reminders)
         rems_stmt = select(Reminder).where(
             Reminder.user_id == user.id,
             Reminder.status != "completed",
-            Reminder.time <= rem_cutoff,
+            Reminder.time >= today_start,
+            Reminder.time < today_end,
         ).order_by(Reminder.time.asc())
         rems = (await db.execute(rems_stmt)).scalars().all()
 
@@ -1298,12 +1366,24 @@ async def get_call_checklist(
             # Check Medication
             m = await db.get(Medication, item_id)
             if m and m.user_id == user.id:
+                sub_parts = []
+                if getattr(m, "strength", None):
+                    sub_parts.append(m.strength)
+                if getattr(m, "dose_quantity", None) and getattr(m, "dose_unit", None):
+                    sub_parts.append(f"{m.dose_quantity} {m.dose_unit}")
+                elif m.dosage:
+                    sub_parts.append(m.dosage)
+                if getattr(m, "route", None):
+                    sub_parts.append(m.route)
+                if getattr(m, "food_instruction", None):
+                    sub_parts.append(m.food_instruction)
+                sub_parts.append(f"scheduled at {m.time}")
                 items.append({
                     "id": m.id,
                     "source": "medication",
                     "category": "Medication",
                     "title": f"Take {m.name}" if not m.name.lower().startswith("take") else m.name,
-                    "subtitle": f"{m.dosage} - scheduled at {m.time}" if m.dosage else f"Scheduled at {m.time}",
+                    "subtitle": " • ".join(sub_parts),
                     "completed": False,
                 })
             # Check Task
@@ -1448,22 +1528,43 @@ async def get_call_checklist(
         )
         taken_med_ids = set((await db.execute(log_stmt)).scalars().all())
 
+        from app.intelligence.medication_schedule import is_medication_due_on, get_all_dose_times
         for m in all_meds:
             if m.id in taken_med_ids or any(it['id'] == m.id for it in items):
                 continue
+            if not is_medication_due_on(m, now_local.date()):
+                continue
             if m.time:
                 try:
-                    parts = m.time.split(":")
-                    m_hour = int(parts[0])
-                    m_min = int(parts[1]) if len(parts) > 1 else 0
-                    m_dt_local = now_local.replace(hour=m_hour, minute=m_min, second=0, microsecond=0)
-                    if local_win_start <= m_dt_local <= local_win_end:
+                    d_times = get_all_dose_times(m)
+                    matched_dose = False
+                    for dt_str in d_times:
+                        t_parts = dt_str.split(":")
+                        m_hour = int(t_parts[0])
+                        m_min = int(t_parts[1]) if len(t_parts) > 1 else 0
+                        m_dt_local = now_local.replace(hour=m_hour, minute=m_min, second=0, microsecond=0)
+                        if local_win_start <= m_dt_local <= local_win_end:
+                            matched_dose = True
+                            break
+                    if matched_dose:
+                        sub_parts = []
+                        if getattr(m, "strength", None):
+                            sub_parts.append(m.strength)
+                        if getattr(m, "dose_quantity", None) and getattr(m, "dose_unit", None):
+                            sub_parts.append(f"{m.dose_quantity} {m.dose_unit}")
+                        elif m.dosage:
+                            sub_parts.append(m.dosage)
+                        if getattr(m, "route", None):
+                            sub_parts.append(m.route)
+                        if getattr(m, "food_instruction", None):
+                            sub_parts.append(m.food_instruction)
+                        sub_parts.append(f"scheduled at {m.time}")
                         items.append({
                             "id": m.id,
                             "source": "medication",
                             "category": "Medication",
                             "title": f"Take {m.name}" if not m.name.lower().startswith("take") else m.name,
-                            "subtitle": f"{m.dosage} - scheduled at {m.time}" if m.dosage else f"Scheduled at {m.time}",
+                            "subtitle": " • ".join(sub_parts),
                             "completed": False,
                         })
                 except Exception:
@@ -1520,18 +1621,143 @@ async def get_call_checklist(
                     "completed": False,
                 })
 
-        # If items still empty, add fallback item from title
+        # 6. Title-based entity resolution if items is still empty
+        import re
+        clean_search_title = ""
+        if title:
+            clean_search_title = re.sub(r"\s*\((?:in\s+)?\d+m\)$", "", title, flags=re.IGNORECASE).strip()
+            clean_search_title = re.sub(r"\s*\(now\)$", "", clean_search_title, flags=re.IGNORECASE).strip()
+            clean_search_title = re.sub(r"^(?:time to take|take|reminder to|remind me to)\s+", "", clean_search_title, flags=re.IGNORECASE).strip()
+
+        if not items and clean_search_title:
+            # Check Medication by name
+            med_q = select(Medication).where(
+                Medication.user_id == user.id,
+                or_(
+                    func.lower(Medication.name) == clean_search_title.lower(),
+                    func.lower(Medication.name).contains(clean_search_title.lower()),
+                    func.lower(clean_search_title).contains(func.lower(Medication.name)),
+                )
+            )
+            matched_med = (await db.execute(med_q)).scalars().first()
+            if matched_med:
+                sub_parts = []
+                if getattr(matched_med, "strength", None):
+                    sub_parts.append(matched_med.strength)
+                if getattr(matched_med, "dose_quantity", None) and getattr(matched_med, "dose_unit", None):
+                    sub_parts.append(f"{matched_med.dose_quantity} {matched_med.dose_unit}")
+                elif matched_med.dosage:
+                    sub_parts.append(matched_med.dosage)
+                if getattr(matched_med, "route", None):
+                    sub_parts.append(matched_med.route)
+                if getattr(matched_med, "food_instruction", None):
+                    sub_parts.append(matched_med.food_instruction)
+                sub_parts.append(f"scheduled at {matched_med.time}")
+                items.append({
+                    "id": matched_med.id,
+                    "source": "medication",
+                    "category": "Medication",
+                    "title": f"Take {matched_med.name}" if not matched_med.name.lower().startswith("take") else matched_med.name,
+                    "subtitle": " • ".join(sub_parts),
+                    "completed": False,
+                })
+
+            if not items:
+                # Check Reminder by title
+                rem_q = select(Reminder).where(
+                    Reminder.user_id == user.id,
+                    or_(
+                        func.lower(Reminder.title) == clean_search_title.lower(),
+                        func.lower(Reminder.title).contains(clean_search_title.lower()),
+                        func.lower(clean_search_title).contains(func.lower(Reminder.title)),
+                    )
+                ).order_by(Reminder.time.desc())
+                matched_rem = (await db.execute(rem_q)).scalars().first()
+                if matched_rem:
+                    items.append({
+                        "id": matched_rem.id,
+                        "source": "reminder",
+                        "category": "Reminder",
+                        "title": matched_rem.title,
+                        "subtitle": matched_rem.time.strftime('%I:%M %p') if matched_rem.time else "Reminder",
+                        "completed": False,
+                    })
+
+            if not items:
+                # Check Task by title
+                task_q = select(Task).where(
+                    Task.user_id == user.id,
+                    or_(
+                        func.lower(Task.title) == clean_search_title.lower(),
+                        func.lower(Task.title).contains(clean_search_title.lower()),
+                        func.lower(clean_search_title).contains(func.lower(Task.title)),
+                    )
+                ).order_by(Task.deadline.asc().nulls_last())
+                matched_task = (await db.execute(task_q)).scalars().first()
+                if matched_task:
+                    items.append({
+                        "id": matched_task.id,
+                        "source": "task",
+                        "category": "Task",
+                        "title": matched_task.title,
+                        "subtitle": f"Priority: {matched_task.priority.capitalize()}",
+                        "completed": False,
+                    })
+
+            if not items:
+                # Check Bill by name
+                bill_q = select(Bill).where(
+                    Bill.user_id == user.id,
+                    or_(
+                        func.lower(Bill.name) == clean_search_title.lower(),
+                        func.lower(Bill.name).contains(clean_search_title.lower()),
+                        func.lower(clean_search_title).contains(func.lower(Bill.name)),
+                    )
+                ).order_by(Bill.due_date.asc())
+                matched_bill = (await db.execute(bill_q)).scalars().first()
+                if matched_bill:
+                    items.append({
+                        "id": matched_bill.id,
+                        "source": "bill",
+                        "category": "Bill",
+                        "title": matched_bill.name,
+                        "subtitle": f"Due {matched_bill.due_date.strftime('%b %d')} - Rs. {matched_bill.amount:g}",
+                        "completed": False,
+                    })
+
+            if not items:
+                # Create a persistent scheduled Reminder in database
+                import uuid as _uuid
+                new_rem_id = str(_uuid.uuid4())
+                new_rem = Reminder(
+                    id=new_rem_id,
+                    user_id=user.id,
+                    title=clean_search_title,
+                    type="reminder_calls",
+                    time=datetime.utcnow(),
+                    status="scheduled",
+                )
+                db.add(new_rem)
+                await db.commit()
+                items.append({
+                    "id": new_rem.id,
+                    "source": "reminder",
+                    "category": "Reminder",
+                    "title": clean_search_title,
+                    "subtitle": "Tap checkbox to mark as completed",
+                    "completed": False,
+                })
+
+        # If items still empty, add fallback item
         if not items:
             items.append({
                 "id": item_id or "reminder_alert",
                 "source": "reminder",
                 "category": "Reminder",
-                "title": title or "Upcoming Reminder",
+                "title": clean_search_title or title or "Upcoming Reminder",
                 "subtitle": "Tap checkbox to mark as completed",
                 "completed": False,
             })
-
-        import re
 
         def _clean_for_speech(t: str) -> str:
             t = re.sub(r"\s*\((?:in\s+)?\d+m\)$", "", t, flags=re.IGNORECASE)
@@ -1596,29 +1822,89 @@ async def complete_checklist_item(
     elif source == "medication":
         m = await db.get(Medication, item_id)
         if m and m.user_id == user.id:
+            # Decrement stock if tracked
+            if getattr(m, "stock_quantity", None) is not None and m.stock_quantity > 0:
+                qty_deduct = 1.0
+                if getattr(m, "dose_quantity", None):
+                    try:
+                        qty_deduct = float(m.dose_quantity)
+                    except ValueError:
+                        qty_deduct = 1.0
+                m.stock_quantity = max(0.0, m.stock_quantity - qty_deduct)
+
             log = MedicationLog(
                 id=str(uuid.uuid4()),
                 medication_id=m.id,
                 user_id=user.id,
                 taken_at=datetime.utcnow(),
+                scheduled_time=m.time,
                 status="taken",
+                source="call_checklist",
+                notes=f"Taken {m.name} ({m.dosage}) via Call Checklist at {datetime.now().strftime('%H:%M on %d %b %Y')}",
             )
             db.add(log)
             await db.commit()
-            await broadcast_domain_change(user.id, "medications", "updated", item_id)
-            await broadcast_domain_change(user.id, "timeline", "updated", item_id)
+            await broadcast_domain_change(user.id, "medication", "dose_logged", item_id, m.name)
+            await broadcast_domain_change(user.id, "medications", "updated", item_id, m.name)
+            await broadcast_domain_change(user.id, "timeline", "completed", item_id, m.name)
             return {"ok": True, "message": f"Medication '{m.name}' logged as taken"}
 
     elif source == "bill":
         b = await db.get(Bill, item_id)
         if b and b.user_id == user.id:
+            from models.database import BillPayment, Expense
+            from core.services.domain_services import _resolve_expense_category
+            now_dt = datetime.utcnow()
+            payment_amount = getattr(b, "remaining_balance", None) or b.amount
+            if payment_amount <= 0:
+                payment_amount = b.amount
+            payment_amount = round(float(payment_amount), 2)
+
+            # Record BillPayment
+            import uuid as _uuid
+            payment = BillPayment(
+                id=str(_uuid.uuid4()),
+                bill_id=b.id,
+                user_id=user.id,
+                amount=payment_amount,
+                payment_date=now_dt,
+                status="confirmed",
+                notes="Marked paid via call checklist",
+            )
+            db.add(payment)
+
+            # Create linked Expense
+            expense_cat = _resolve_expense_category(b.category or b.name)
+            expense = Expense(
+                id=str(_uuid.uuid4()),
+                user_id=user.id,
+                amount=payment_amount,
+                currency="INR",
+                category=expense_cat,
+                description=f"Bill payment: {b.name}",
+                date=now_dt,
+                merchant=getattr(b, "provider", None) or b.name,
+                source="bill_payment",
+                linked_bill_id=b.id,
+                linked_payment_id=payment.id,
+                idempotency_key=f"bill_pay_{b.id}_{payment.id}",
+            )
+            db.add(expense)
+            payment.linked_expense_id = expense.id
+
+            # Update bill status
             b.is_paid = True
-            b.paid_at = datetime.utcnow()
+            b.status = "paid"
+            b.paid_at = now_dt
+            b.amount_paid = round(getattr(b, "amount_paid", 0.0) + payment_amount, 2)
+            b.remaining_balance = 0.0
+
             scheduler.cancel_entity_jobs("bill", item_id)
             await db.commit()
             await broadcast_domain_change(user.id, "bills", "updated", item_id)
+            await broadcast_domain_change(user.id, "expense", "created", expense.id, expense.description)
             await broadcast_domain_change(user.id, "timeline", "updated", item_id)
-            return {"ok": True, "message": f"Bill '{b.name}' marked as paid"}
+            return {"ok": True, "message": f"Bill '{b.name}' marked as paid and expense of ₹{payment_amount:,.0f} created"}
 
     elif source == "reminder":
         r = await db.get(Reminder, item_id)
@@ -1626,6 +1912,7 @@ async def complete_checklist_item(
             r.status = "completed"
             scheduler.cancel_entity_jobs("reminder", item_id)
             await db.commit()
+            await broadcast_domain_change(user.id, "reminder", "updated", item_id)
             await broadcast_domain_change(user.id, "reminders", "updated", item_id)
             await broadcast_domain_change(user.id, "timeline", "updated", item_id)
             return {"ok": True, "message": f"Reminder '{r.title}' marked as completed"}
@@ -1659,6 +1946,123 @@ async def complete_checklist_item(
             scheduler.cancel_entity_jobs("routine", item_id)
             await broadcast_domain_change(user.id, "timeline", "updated", item_id)
             return {"ok": True, "message": f"Routine '{r_item.title}' marked as completed"}
+
+    # Fallback by title or category if item_id was not matched by primary key
+    title = payload.get("title") or ""
+    clean_title = re.sub(r"\s*\((?:in\s+)?\d+m\)$", "", title, flags=re.IGNORECASE).strip()
+    clean_title = re.sub(r"\s*\(now\)$", "", clean_title, flags=re.IGNORECASE).strip()
+    clean_title = re.sub(r"^(?:time to take|take|reminder to|remind me to)\s+", "", clean_title, flags=re.IGNORECASE).strip()
+
+    if clean_title:
+        # Check Medication
+        if source in ("medication", "medicine") or any(w in clean_title.lower() for w in ["paracetamol", "tablet", "pill", "vitamin", "dose", "syrup"]):
+            m_match = (await db.execute(
+                select(Medication).where(
+                    Medication.user_id == user.id,
+                    or_(
+                        func.lower(Medication.name) == clean_title.lower(),
+                        func.lower(Medication.name).contains(clean_title.lower()),
+                        func.lower(clean_title).contains(func.lower(Medication.name)),
+                    )
+                )
+            )).scalars().first()
+            if m_match:
+                if getattr(m_match, "stock_quantity", None) is not None and m_match.stock_quantity > 0:
+                    m_match.stock_quantity = max(0.0, m_match.stock_quantity - 1.0)
+                log = MedicationLog(
+                    id=str(uuid.uuid4()),
+                    medication_id=m_match.id,
+                    user_id=user.id,
+                    taken_at=datetime.utcnow(),
+                    scheduled_time=m_match.time,
+                    status="taken",
+                    source="call_checklist",
+                    notes=f"Taken {m_match.name} via Call Checklist at {datetime.now().strftime('%H:%M on %d %b %Y')}",
+                )
+                db.add(log)
+                scheduler.cancel_entity_jobs("medication", m_match.id)
+                await db.commit()
+                await broadcast_domain_change(user.id, "medication", "dose_logged", m_match.id, m_match.name)
+                await broadcast_domain_change(user.id, "medications", "updated", m_match.id, m_match.name)
+                await broadcast_domain_change(user.id, "timeline", "completed", m_match.id, m_match.name)
+                return {"ok": True, "message": f"Medication '{m_match.name}' logged as taken"}
+
+        # Check Reminder
+        r_match = (await db.execute(
+            select(Reminder).where(
+                Reminder.user_id == user.id,
+                or_(
+                    func.lower(Reminder.title) == clean_title.lower(),
+                    func.lower(Reminder.title).contains(clean_title.lower()),
+                    func.lower(clean_title).contains(func.lower(Reminder.title)),
+                )
+            ).order_by(Reminder.time.desc())
+        )).scalars().first()
+        if r_match:
+            r_match.status = "completed"
+            scheduler.cancel_entity_jobs("reminder", r_match.id)
+            await db.commit()
+            await broadcast_domain_change(user.id, "reminder", "updated", r_match.id)
+            await broadcast_domain_change(user.id, "reminders", "updated", r_match.id)
+            await broadcast_domain_change(user.id, "timeline", "updated", r_match.id)
+            return {"ok": True, "message": f"Reminder '{r_match.title}' marked as completed"}
+
+        # Check Task
+        t_match = (await db.execute(
+            select(Task).where(
+                Task.user_id == user.id,
+                or_(
+                    func.lower(Task.title) == clean_title.lower(),
+                    func.lower(Task.title).contains(clean_title.lower()),
+                    func.lower(clean_title).contains(func.lower(Task.title)),
+                )
+            ).order_by(Task.deadline.asc().nulls_last())
+        )).scalars().first()
+        if t_match:
+            t_match.status = "completed"
+            t_match.completed_at = datetime.utcnow()
+            scheduler.cancel_entity_jobs("task", t_match.id)
+            await db.commit()
+            await broadcast_domain_change(user.id, "tasks", "updated", t_match.id)
+            await broadcast_domain_change(user.id, "timeline", "updated", t_match.id)
+            return {"ok": True, "message": f"Task '{t_match.title}' marked as completed"}
+
+        # Check Bill
+        b_match = (await db.execute(
+            select(Bill).where(
+                Bill.user_id == user.id,
+                or_(
+                    func.lower(Bill.name) == clean_title.lower(),
+                    func.lower(Bill.name).contains(clean_title.lower()),
+                    func.lower(clean_title).contains(func.lower(Bill.name)),
+                )
+            ).order_by(Bill.due_date.asc())
+        )).scalars().first()
+        if b_match:
+            b_match.is_paid = True
+            b_match.paid_at = datetime.utcnow()
+            scheduler.cancel_entity_jobs("bill", b_match.id)
+            await db.commit()
+            await broadcast_domain_change(user.id, "bills", "updated", b_match.id)
+            await broadcast_domain_change(user.id, "timeline", "updated", b_match.id)
+            return {"ok": True, "message": f"Bill '{b_match.name}' marked as paid"}
+
+        # Persist a completed Reminder record
+        new_rem_id = str(uuid.uuid4())
+        new_rem = Reminder(
+            id=new_rem_id,
+            user_id=user.id,
+            title=clean_title,
+            type="reminder_calls",
+            time=datetime.utcnow(),
+            status="completed",
+        )
+        db.add(new_rem)
+        await db.commit()
+        await broadcast_domain_change(user.id, "reminder", "updated", new_rem_id)
+        await broadcast_domain_change(user.id, "reminders", "updated", new_rem_id)
+        await broadcast_domain_change(user.id, "timeline", "updated", new_rem_id)
+        return {"ok": True, "message": f"Reminder '{clean_title}' marked as completed"}
 
     return {"ok": False, "message": "Item not found or already completed"}
 

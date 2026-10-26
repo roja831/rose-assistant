@@ -6,8 +6,23 @@ class DeviceIntentService {
   static final DeviceIntentService instance = DeviceIntentService._();
   DeviceIntentService._();
 
+  String _formatDialNumber(String phone) {
+    final digits = phone.replaceAll(RegExp(r'\D'), '');
+    if (digits.length == 10) {
+      return '+91$digits';
+    } else if (digits.length == 11 && digits.startsWith('0')) {
+      return '+91${digits.substring(1)}';
+    } else if (digits.length == 12 && digits.startsWith('91')) {
+      return '+$digits';
+    } else if (phone.startsWith('+')) {
+      return '+$digits';
+    }
+    return digits.length >= 10 ? '+91$digits' : (digits.isNotEmpty ? '+$digits' : phone);
+  }
+
   Future<bool> makePhoneCall(String phoneNumber) async {
-    final uri = Uri.parse('tel:${Uri.encodeComponent(phoneNumber)}');
+    final dialNumber = _formatDialNumber(phoneNumber);
+    final uri = Uri.parse('tel:${Uri.encodeComponent(dialNumber)}');
     if (await canLaunchUrl(uri)) {
       return await launchUrl(uri);
     }
@@ -15,10 +30,11 @@ class DeviceIntentService {
   }
 
   Future<bool> sendSms(String phone, {String? message}) async {
+    final formattedPhone = _formatDialNumber(phone);
     final uri = Uri.parse(
       message != null 
-        ? 'sms:$phone?body=${Uri.encodeComponent(message)}'
-        : 'sms:$phone'
+        ? 'sms:$formattedPhone?body=${Uri.encodeComponent(message)}'
+        : 'sms:$formattedPhone'
     );
     if (await canLaunchUrl(uri)) {
       return await launchUrl(uri);

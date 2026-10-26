@@ -75,21 +75,45 @@ def detect_and_merge(
 
 def _looks_incomplete(text: str) -> bool:
     """Heuristic: does the text look like the user stopped mid-sentence?"""
-    text = text.strip().rstrip(".")
+    raw = text.strip()
+    if not raw:
+        return False
 
-    # Very short fragments (< 5 words) that don't end with punctuation
-    words = text.split()
-    if len(words) < 3 and not text.endswith(("?", "!", ".")):
-        return True
+    has_terminal_punct = raw.endswith(("?", "!", "."))
+    clean_text = raw.rstrip(".!?")
+    clean_lower = clean_text.lower().strip()
+    words = clean_text.split()
 
-    # Trailing conjunctions / prepositions
-    trailing = text.lower().split()[-1] if text.split() else ""
+    # Common standalone greetings, answers, affirmations, and voice check-ins are NEVER incomplete
+    standalone_phrases = {
+        "hello", "hi", "hey", "hello hello", "hello, hello", "hi there", "hey there",
+        "good morning", "good afternoon", "good evening", "good night",
+        "yes", "yeah", "yep", "yup", "no", "nope", "sure", "ok", "okay",
+        "fine", "alright", "right", "exactly", "correct", "definitely",
+        "thanks", "thank you", "bye", "goodbye", "see you", "see ya",
+        "i agree", "i see", "got it", "understood", "cool", "nice",
+        "what", "why", "who", "when", "where", "how", "pardon", "sorry",
+        "are you hearing", "are you there", "can you hear me", "can you hear",
+        "right now", "testing",
+    }
+    if clean_lower in standalone_phrases:
+        return False
+
+    # Explicit questions or exclamations are complete
+    if raw.endswith(("?", "!")):
+        return False
+
+    trailing = words[-1].lower() if words else ""
     incomplete_endings = {
         "and", "but", "or", "so", "because", "when", "if", "then",
         "with", "for", "to", "at", "in", "on", "by", "from",
         "also", "like", "that", "which", "who", "where", "about",
     }
     if trailing in incomplete_endings:
+        return True
+
+    # Very short fragment (< 3 words) without terminal punctuation that isn't a known phrase
+    if len(words) < 3 and not has_terminal_punct:
         return True
 
     return False

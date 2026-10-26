@@ -143,6 +143,48 @@ class MainActivity : FlutterActivity() {
                             result.error("A11Y_ERROR", e.message, null)
                         }
                     }
+                    "makeWhatsAppCall" -> {
+                        val phone = call.argument<String>("phone")
+                        val video = call.argument<Boolean>("video") ?: false
+                        if (phone.isNullOrBlank()) {
+                            result.error("CALL_ERROR", "phone required", null)
+                        } else {
+                            var launchedDirect = false
+                            try {
+                                val cleanDigits = phone.replace(Regex("[^0-9]"), "")
+                                val targetPhone = if (cleanDigits.length >= 10) cleanDigits.takeLast(10) else cleanDigits
+                                val resolver = contentResolver
+                                val uri = android.provider.ContactsContract.Data.CONTENT_URI
+                                val mime = if (video) "vnd.android.cursor.item/vnd.com.whatsapp.video.call" else "vnd.android.cursor.item/vnd.com.whatsapp.voip.call"
+                                val projection = arrayOf(android.provider.ContactsContract.Data._ID)
+                                val selection = "${android.provider.ContactsContract.Data.MIMETYPE} = ? AND ${android.provider.ContactsContract.Data.DATA1} LIKE ?"
+                                val selectionArgs = arrayOf(mime, "%$targetPhone%")
+                                resolver.query(uri, projection, selection, selectionArgs, null)?.use { cursor ->
+                                    if (cursor.moveToFirst()) {
+                                        val idIndex = cursor.getColumnIndex(android.provider.ContactsContract.Data._ID)
+                                        val dataId = cursor.getLong(idIndex)
+                                        val dataUri = android.net.Uri.parse("content://com.android.contacts/data/$dataId")
+                                        val intent = Intent().apply {
+                                            action = Intent.ACTION_VIEW
+                                            setDataAndType(dataUri, mime)
+                                            setPackage("com.whatsapp")
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        startActivity(intent)
+                                        launchedDirect = true
+                                        result.success(true)
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                android.util.Log.w("MainActivity", "Direct WhatsApp VoIP query failed: ${e.message}")
+                            }
+                            if (!launchedDirect) {
+                                // Arm accessibility service for auto-tap fallback
+                                (RoseAccessibilityService.lastInstance as? RoseAccessibilityController)?.armForCall(video)
+                                result.success(false)
+                            }
+                        }
+                    }
                     "sendWhatsAppVoiceNote" -> {
                         // Speak the text into a real audio file and hand it to
                         // WhatsApp as an audio attachment (with the accessibility
@@ -189,15 +231,23 @@ class MainActivity : FlutterActivity() {
                     }
                     "makeCall" -> {
                         // Fully automatic phone call via ACTION_CALL (no confirm dialog).
-                        // Requires CALL_PHONE runtime permission.
+                        // Requires CALL_PHONE runtime permission. Prepend +91 for normal calls in India.
                         val phone = call.argument<String>("phone")
                         if (phone == null) {
                             result.error("CALL_ERROR", "phone required", null)
                         } else {
                             try {
+                                val digits = phone.replace(Regex("\\D"), "")
+                                val dialPhone = when {
+                                    digits.length == 10 -> "+91$digits"
+                                    digits.length == 11 && digits.startsWith("0") -> "+91" + digits.substring(1)
+                                    digits.length == 12 && digits.startsWith("91") -> "+$digits"
+                                    phone.startsWith("+") -> "+$digits"
+                                    else -> if (digits.length >= 10) "+91$digits" else if (digits.isNotEmpty()) "+$digits" else phone
+                                }
                                 val intent = android.content.Intent(
                                     android.content.Intent.ACTION_CALL,
-                                    android.net.Uri.parse("tel:$phone")
+                                    android.net.Uri.parse("tel:$dialPhone")
                                 )
                                 intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                                 startActivity(intent)

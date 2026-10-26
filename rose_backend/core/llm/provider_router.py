@@ -310,11 +310,13 @@ class _ProviderGate:
 
     def record_failure(self, reason: str) -> None:
         self._failures += 1
-        backoff = min(300.0, 20.0 * (2 ** min(self._failures - 1, 4)))
+        # Shorter backoff: 3s -> 6s -> 12s -> max 30s.
+        # Live voice interactions happen every 3-5 seconds; a 300s lock-out ruins calls.
+        backoff = min(30.0, 3.0 * (2 ** min(self._failures - 1, 4)))
         self._cooldown_until = time.monotonic() + backoff
         logger.warning(
             f"[ROUTER] {self.name} marked unavailable ({reason}); "
-            f"next attempt in ~{backoff:.0f}s"
+            f"next attempt in ~{backoff:.1f}s"
         )
 
 
@@ -743,16 +745,14 @@ async def _groq_stream(
     # If the primary model hits a rate limit across all keys, fallback to a fast, 
     # generous-limit model (especially useful for voice/chat).
     models_to_try = [primary_model]
-    if primary_model != "llama-3.1-8b-instant":
-        models_to_try.append("llama-3.1-8b-instant")
+    for alt in ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"):
+        if alt != primary_model and alt not in models_to_try:
+            models_to_try.append(alt)
 
     global _groq_key_index
     n_keys = len(pool)
     
     for model in models_to_try:
-        # Snapshot the cursor BEFORE the loop — mutating it inside would cause the
-        # index arithmetic (_groq_key_index + attempt) to drift mid-flight and
-        # revisit the same keys (the bug visible as "#1, #3, #1, #5, #5" in logs).
         start = _groq_key_index
         for attempt in range(n_keys):
             slot = (start + attempt) % n_keys
@@ -773,18 +773,16 @@ async def _groq_stream(
                     async with client.stream(
                         "POST", GROQ_CHAT_URL, json=payload, headers=headers
                     ) as resp:
-                        if resp.status_code == 429:
+                        if resp.status_code != 200:
                             logger.warning(
                                 f"[ROUTER] Groq key #{slot + 1}/{n_keys} on model {model} "
-                                f"rate-limited (429); trying next key"
+                                f"status {resp.status_code}; trying next key"
                             )
-                            # Advance global cursor for the NEXT request (after loop).
                             _groq_key_index = (slot + 1) % n_keys
                             continue
-                        if resp.status_code in (401, 403):
-                            raise _ProviderUnavailable("authentication failed on Groq", status=resp.status_code)
-                        if resp.status_code != 200:
-                            raise _ProviderUnavailable(f"Groq status {resp.status_code}", status=resp.status_code)
+                        
+                        full_buf = ""
+                        prev_clean_len = 0
                         async for line in resp.aiter_lines():
                             stripped = line.strip()
                             if not stripped.startswith("data:"):
@@ -796,21 +794,40 @@ async def _groq_stream(
                                 evt = json.loads(payload_str)
                             except Exception:
                                 continue
-                            delta = (evt.get("choices") or [{}])[0].get("delta", {})
-                            content = delta.get("content", "")
+                            choice0 = (evt.get("choices") or [{}])[0]
+                            delta = choice0.get("delta") or {}
+                            content = delta.get("content") or delta.get("text") or choice0.get("text") or ""
                             if content:
-                                yield content
-                        # Success — advance cursor past this key for next request.
+                                full_buf += content
+                                # Strip complete or in-progress <think> blocks
+                                cleaned = re.sub(r"<think>.*?</think>", "", full_buf, flags=re.DOTALL)
+                                trailing = re.search(r"<think>[^<]*$", cleaned)
+                                if trailing:
+                                    cleaned = cleaned[: trailing.start()]
+                                if len(cleaned) > prev_clean_len:
+                                    out_chunk = cleaned[prev_clean_len:]
+                                    prev_clean_len = len(cleaned)
+                                    yield out_chunk
+                        if prev_clean_len > 0:
+                            _groq_key_index = (slot + 1) % n_keys
+                            return
+                        logger.warning(
+                            f"[ROUTER] Groq key #{slot + 1}/{n_keys} on model {model} "
+                            f"returned 0 content tokens; trying next key"
+                        )
                         _groq_key_index = (slot + 1) % n_keys
-                        return
-            except httpx.TimeoutException as e:
-                raise _ProviderUnavailable(f"Groq timeout ({type(e).__name__})") from e
-            except httpx.HTTPError as e:
-                raise _ProviderUnavailable(f"Groq connection error: {type(e).__name__}") from e
+                        continue
+            except (httpx.TimeoutException, httpx.HTTPError) as e:
+                logger.warning(
+                    f"[ROUTER] Groq key #{slot + 1}/{n_keys} on model {model} "
+                    f"network error ({type(e).__name__}); trying next key"
+                )
+                _groq_key_index = (slot + 1) % n_keys
+                continue
                 
     # All keys on all models exhausted
     raise _ProviderUnavailable(
-        f"HTTP 429 (rate limit) from Groq — all {n_keys} key(s) exhausted across models", status=429
+        f"Groq unavailable — all {n_keys} key(s) exhausted across models", status=429
     )
 
 
@@ -822,14 +839,14 @@ async def _groq_generate(messages: list[dict], *, task: str, timeout: float) -> 
     primary_model = _provider_model("groq", task)
 
     models_to_try = [primary_model]
-    if primary_model != "llama-3.1-8b-instant":
-        models_to_try.append("llama-3.1-8b-instant")
+    for alt in ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"):
+        if alt != primary_model and alt not in models_to_try:
+            models_to_try.append(alt)
 
     global _groq_key_index
     n_keys = len(pool)
     
     for model in models_to_try:
-        # Snapshot cursor before loop (same fix as _groq_stream).
         start = _groq_key_index
         for attempt in range(n_keys):
             slot = (start + attempt) % n_keys
@@ -848,28 +865,31 @@ async def _groq_generate(messages: list[dict], *, task: str, timeout: float) -> 
             try:
                 async with httpx.AsyncClient(timeout=timeout) as client:
                     resp = await client.post(GROQ_CHAT_URL, json=payload, headers=headers)
-                if resp.status_code == 429:
+                if resp.status_code != 200:
                     logger.warning(
                         f"[ROUTER] Groq key #{slot + 1}/{n_keys} on model {model} "
-                        f"rate-limited (429); trying next key"
+                        f"status {resp.status_code}; trying next key"
                     )
                     _groq_key_index = (slot + 1) % n_keys
                     continue
-                if resp.status_code not in (200,):
-                    raise _ProviderUnavailable(f"Groq status {resp.status_code}", status=resp.status_code)
                 choices = resp.json().get("choices") or []
                 if not choices:
-                    raise _ProviderUnavailable("Groq returned no choices")
+                    logger.warning(f"[ROUTER] Groq key #{slot + 1}/{n_keys} returned no choices; trying next key")
+                    _groq_key_index = (slot + 1) % n_keys
+                    continue
                 _groq_key_index = (slot + 1) % n_keys  # advance for next request
                 return _clean_response(choices[0].get("message", {}).get("content", ""))
-            except httpx.TimeoutException as e:
-                raise _ProviderUnavailable(f"Groq timeout ({type(e).__name__})") from e
-            except httpx.HTTPError as e:
-                raise _ProviderUnavailable(f"Groq connection error: {type(e).__name__}") from e
+            except (httpx.TimeoutException, httpx.HTTPError) as e:
+                logger.warning(
+                    f"[ROUTER] Groq key #{slot + 1}/{n_keys} on model {model} "
+                    f"network error ({type(e).__name__}); trying next key"
+                )
+                _groq_key_index = (slot + 1) % n_keys
+                continue
                 
     # All keys on all models exhausted
     raise _ProviderUnavailable(
-        f"HTTP 429 (rate limit) from Groq — all {n_keys} key(s) exhausted across models", status=429
+        f"Groq unavailable — all {n_keys} key(s) exhausted across models", status=429
     )
 
 

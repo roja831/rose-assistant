@@ -74,13 +74,13 @@ class EmailAssistantNotifier {
     }
   }
 
-  static Future<bool> approveAction(String logId) async {
+  static Future<Map<String, dynamic>?> approveAction(String logId) async {
     try {
-      await ApiService.instance
+      final res = await ApiService.instance
           .post('/api/modules/email-assistant/approve/$logId');
-      return true;
+      return res.data as Map<String, dynamic>?;
     } catch (_) {
-      return false;
+      return null;
     }
   }
 
@@ -103,11 +103,21 @@ class EmailAssistantNotifier {
     }
   }
 
+  static Future<Map<String, dynamic>?> generateDeliverable(String logId) async {
+    try {
+      final res = await ApiService.instance
+          .post('/api/modules/email-assistant/deliverable/$logId');
+      return res.data as Map<String, dynamic>?;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<String?> generatePdf(String logId) async {
     try {
       final res = await ApiService.instance
-          .post('/api/modules/email-assistant/generate-pdf/$logId');
-      return res.data['pdf_url'] as String?;
+          .post('/api/modules/email-assistant/deliverable/$logId');
+      return (res.data['deliverable_url'] ?? res.data['pdf_url']) as String?;
     } catch (_) {
       return null;
     }

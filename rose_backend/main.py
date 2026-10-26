@@ -43,7 +43,7 @@ from api.voice import router as voice_router
 from api.websocket import router as ws_router
 from api.calls_router import router as calls_router
 from api.proactive import router as proactive_router
-from api.modules import tasks, memory, timeline, medications, expenses, shopping, inventory, calendar, bills, news, hurry, location, reminders, reminder_calls, extracted_items, contacts, email_assistant
+from api.modules import tasks, memory, timeline, medications, expenses, shopping, inventory, calendar, bills, news, hurry, location, reminders, reminder_calls, extracted_items, contacts, email_assistant, youtube_learning, habits
 from api.modules.call_relay import router as call_relay_router
 from shopping.router import router as shopping_router, v1_router as shopping_v1_router
 from models.database import engine, Base, AsyncSessionLocal, Task
@@ -73,15 +73,19 @@ def _cleanup_static_files():
 
 
 async def _recover_task_reminders():
-    """Re-register reminder jobs for future task deadlines.
+    """Re-register reminder jobs for future task deadlines and recurring tasks.
 
     Scheduler jobs live in memory only, so without this sweep every reminder
     for a not-yet-due task would be lost whenever the backend restarts.
     """
     try:
+        from sqlalchemy import or_
         async with AsyncSessionLocal() as db:
             result = await db.execute(
-                select(Task).where(Task.status == "active", Task.deadline.isnot(None))
+                select(Task).where(
+                    Task.status.in_(("active", "pending")),
+                    or_(Task.deadline.isnot(None), Task.is_recurring == True)
+                )
             )
             now = datetime.now(timezone.utc)
             count = 0
@@ -91,10 +95,48 @@ async def _recover_task_reminders():
                         task_id=t.id, title=t.title, deadline=t.deadline, user_id=t.user_id
                     )
                     count += 1
+                elif getattr(t, "is_recurring", False) and t.deadline:
+                    scheduler.schedule_task_reminders(
+                        task_id=t.id, title=t.title, deadline=t.deadline, user_id=t.user_id
+                    )
+                    count += 1
         if count:
-            logger.info(f"⏰ Re-scheduled reminders for {count} upcoming task(s)")
+            logger.info(f"⏰ Re-scheduled reminders for {count} upcoming/recurring task(s)")
     except Exception as e:
         logger.warning(f"Task reminder recovery failed (non-fatal): {e}")
+
+
+async def _recover_habit_reminders():
+    """Re-register daily habit reminders on startup."""
+    try:
+        from models.database import Habit
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                select(Habit).where(
+                    Habit.is_active == True,
+                    Habit.reminders_enabled == True,
+                    Habit.time.isnot(None)
+                )
+            )
+            habits_list = result.scalars().all()
+            count = 0
+            for h in habits_list:
+                scheduler.schedule_habit_reminders(
+                    habit_id=h.id,
+                    title=h.title,
+                    time_str=h.time,
+                    days=h.days,
+                    user_id=h.user_id,
+                    reminders_enabled=h.reminders_enabled,
+                    call_reminders=h.call_reminders,
+                    reminder_minutes=h.reminder_minutes,
+                    reminder_channel=h.reminder_channel,
+                )
+                count += 1
+            if count:
+                logger.info(f"⏰ Re-scheduled reminders for {count} active habit(s)")
+    except Exception as e:
+        logger.warning(f"Habit reminder recovery failed (non-fatal): {e}")
 
 
 async def _recover_medication_reminders():
@@ -348,6 +390,24 @@ async def _ensure_schema_columns(db_engine=None):
         ],
         "tasks": [
             ("source", "VARCHAR(30)"),
+            ("is_recurring", "BOOLEAN DEFAULT 0"),
+            ("recurrence_rule", "VARCHAR(100)"),
+            ("completed_occurrences", "TEXT DEFAULT '[]'"),
+            ("skipped_occurrences", "TEXT DEFAULT '[]'"),
+            ("updated_at", "DATETIME"),
+        ],
+        "habits": [
+            ("time", "VARCHAR(20)"),
+            ("days", "VARCHAR(100)"),
+            ("target_count", "INTEGER"),
+            ("is_flexible", "BOOLEAN DEFAULT 0"),
+            ("is_active", "BOOLEAN DEFAULT 1"),
+            ("reminders_enabled", "BOOLEAN DEFAULT 1"),
+            ("reminder_minutes", "INTEGER DEFAULT 5"),
+            ("reminder_channel", "VARCHAR(20) DEFAULT 'both'"),
+            ("call_reminders", "BOOLEAN DEFAULT 1"),
+            ("skipped_dates", "TEXT DEFAULT '[]'"),
+            ("completed_dates", "TEXT DEFAULT '[]'"),
             ("updated_at", "DATETIME"),
         ],
         "expenses": [
@@ -355,11 +415,31 @@ async def _ensure_schema_columns(db_engine=None):
             ("source", "VARCHAR(30)"),
             ("merchant", "VARCHAR(200)"),
             ("payment_method", "VARCHAR(50)"),
+            ("linked_bill_id", "VARCHAR(100)"),
+            ("linked_payment_id", "VARCHAR(100)"),
+            ("idempotency_key", "VARCHAR(128)"),
+            ("notes", "TEXT"),
+            ("receipt_url", "VARCHAR(500)"),
+            ("updated_at", "DATETIME"),
         ],
         "bills": [
             ("provider", "VARCHAR(200)"),
+            ("amount_paid", "FLOAT DEFAULT 0.0"),
+            ("remaining_balance", "FLOAT DEFAULT 0.0"),
+            ("billing_period", "VARCHAR(50)"),
+            ("status", "VARCHAR(30) DEFAULT 'pending'"),
+            ("is_estimated", "BOOLEAN DEFAULT 0"),
+            ("advance_reminder_days", "INTEGER DEFAULT 7"),
+            ("recurrence_rule", "VARCHAR(100)"),
+            ("last_generated_period", "VARCHAR(50)"),
+            ("provider_reference", "VARCHAR(100)"),
+            ("notes", "TEXT"),
             ("remind_day_before", "BOOLEAN DEFAULT 1"),
             ("remind_on_day", "BOOLEAN DEFAULT 1"),
+            ("updated_at", "DATETIME"),
+        ],
+        "monthly_budgets": [
+            ("warning_threshold", "FLOAT DEFAULT 0.8"),
             ("updated_at", "DATETIME"),
         ],
         "timeline_events": [
@@ -375,6 +455,35 @@ async def _ensure_schema_columns(db_engine=None):
             ("email", "VARCHAR(200)"),
             ("organization", "VARCHAR(200)"),
             ("notes", "TEXT"),
+        ],
+        "medications": [
+            ("strength", "VARCHAR(50)"),
+            ("dosage_form", "VARCHAR(50)"),
+            ("dose_quantity", "VARCHAR(50)"),
+            ("dose_unit", "VARCHAR(50)"),
+            ("route", "VARCHAR(50)"),
+            ("site", "VARCHAR(50)"),
+            ("food_instruction", "VARCHAR(100)"),
+            ("food_timing", "VARCHAR(100)"),
+            ("recurrence_rule", "VARCHAR(100)"),
+            ("specific_dates", "VARCHAR(100)"),
+            ("stock_quantity", "FLOAT"),
+            ("stock_unit", "VARCHAR(50)"),
+            ("is_active", "BOOLEAN DEFAULT 1"),
+            ("updated_at", "DATETIME"),
+        ],
+        "medication_logs": [
+            ("scheduled_time", "DATETIME"),
+            ("source", "VARCHAR(50) DEFAULT 'chat'"),
+        ],
+        "inventory_items": [
+            ("original_name", "VARCHAR(200)"),
+            ("package_size", "VARCHAR(100)"),
+            ("quantity_status", "VARCHAR(30) DEFAULT 'specified'"),
+            ("need_status", "VARCHAR(30) DEFAULT 'normal'"),
+            ("priority", "VARCHAR(20) DEFAULT 'normal'"),
+            ("notes", "VARCHAR(500)"),
+            ("source", "VARCHAR(50) DEFAULT 'manual'"),
         ],
     }
     try:
@@ -413,6 +522,13 @@ async def _ensure_schema_indexes(db_engine=None):
         "CREATE INDEX IF NOT EXISTS ix_tasks_created_at ON tasks (created_at)",
         "CREATE INDEX IF NOT EXISTS ix_expenses_user_id ON expenses (user_id)",
         "CREATE INDEX IF NOT EXISTS ix_expenses_date ON expenses (date)",
+        "CREATE INDEX IF NOT EXISTS ix_expenses_linked_bill_id ON expenses (linked_bill_id)",
+        "CREATE INDEX IF NOT EXISTS ix_bills_user_id ON bills (user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_bills_due_date ON bills (due_date)",
+        "CREATE INDEX IF NOT EXISTS ix_bill_payments_bill_id ON bill_payments (bill_id)",
+        "CREATE INDEX IF NOT EXISTS ix_bill_payments_user_id ON bill_payments (user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_monthly_budgets_user_id ON monthly_budgets (user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_daily_budgets_user_id ON daily_budgets (user_id)",
         "CREATE INDEX IF NOT EXISTS ix_reminders_user_id ON reminders (user_id)",
     ]
     try:
@@ -527,6 +643,7 @@ async def lifespan(app: FastAPI):
         )
         # Re-register daily medication reminders (lost on restart)
         asyncio.create_task(_recover_medication_reminders())
+        asyncio.create_task(_recover_habit_reminders())
         # Register bill due-date alerts (1 week + 24 hours before each bill)
         asyncio.create_task(_recover_bill_reminders())
         asyncio.create_task(_recover_calendar_reminders())
@@ -613,6 +730,7 @@ app.add_middleware(
 # Static files for exported documents
 os.makedirs("static/exports", exist_ok=True)
 os.makedirs("static/audio", exist_ok=True)
+os.makedirs("static/youtube_frames", exist_ok=True)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 # Routers
@@ -644,7 +762,9 @@ app.include_router(reminder_calls.router, prefix="/api/modules/reminder_calls", 
 app.include_router(extracted_items.router, prefix="/api/modules/extractions", tags=["extractions"])
 app.include_router(contacts.router, prefix="/api/modules/contacts", tags=["contacts"])
 app.include_router(email_assistant.router, prefix="/api/modules/email-assistant", tags=["email_assistant"])
+app.include_router(habits.router, prefix="/api/modules/habits", tags=["habits"])
 app.include_router(call_relay_router, prefix="/api/modules/call-relay", tags=["call_relay"])
+app.include_router(youtube_learning.router)
 
 # Shopping has its own provider-based service (see shopping/). The older
 # /api/modules/shopping route above stays mounted for already-installed app

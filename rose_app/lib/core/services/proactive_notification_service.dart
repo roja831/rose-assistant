@@ -188,8 +188,9 @@ class ProactiveNotificationService {
 
     switch (rule.action.type) {
       case 'call':
+        final dialNumber = _formatForNormalCall(phoneTarget);
         await _messagingService.makePhoneCall(
-          phoneTarget,
+          dialNumber,
           ttsMessage: rule.action.ttsMessage ?? rule.action.message,
         );
         break;
@@ -275,16 +276,29 @@ class ProactiveNotificationService {
     }
   }
 
-  /// Returns a normalized, dialable phone number (with +) or null when the raw
-  /// value has no digits / isn't long enough to be a real number. A bare name
-  /// like "dona" or "dona in whatsapp" ALWAYS yields null.
+  /// Formats phone number for dialing a normal phone call.
+  /// Prepends India's country code (+91) before 10-digit numbers so dialing succeeds.
+  /// In WhatsApp call it is not needed.
+  String _formatForNormalCall(String phone) {
+    final digits = phone.replaceAll(RegExp(r'\D'), '');
+    if (digits.length == 10) {
+      return '+91$digits';
+    } else if (digits.length == 11 && digits.startsWith('0')) {
+      return '+91${digits.substring(1)}';
+    } else if (digits.length == 12 && digits.startsWith('91')) {
+      return '+$digits';
+    } else if (phone.startsWith('+')) {
+      return '+$digits';
+    }
+    return digits.length >= 10 ? '+91$digits' : (digits.isNotEmpty ? '+$digits' : phone);
+  }
+
+  /// Returns a clean phone number or null when the raw value has no digits / isn't long enough.
   String? _phoneOrNull(String? value) {
     if (value == null || value.isEmpty) return null;
-    final cleaned = value.replaceAll(RegExp(r'[^\d+]'), '');
-    if (cleaned.length < 7) return null;
-    final digits = cleaned.replaceAll('+', '');
+    final digits = value.replaceAll(RegExp(r'\D'), '');
     if (digits.length < 7) return null;
-    return cleaned.startsWith('+') ? cleaned : '+$cleaned';
+    return value.trim();
   }
 
   Future<bool> isNotificationAccessGranted() async {

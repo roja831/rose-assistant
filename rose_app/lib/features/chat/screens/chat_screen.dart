@@ -465,11 +465,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 
   String _cleanTextForTts(String text) {
-    var clean = text.replaceAll(RegExp(r'[*_#`]'), '');
+    // Strip markdown links like [Open in Google Maps](url) -> ""
+    var clean = text.replaceAll(RegExp(r'\[(?:Open in )?[^\]]+\]\([^\)]+\)', caseSensitive: false), '');
+    clean = clean.replaceAll(RegExp(r'https?://\S+'), '');
+    clean = clean.replaceAll(RegExp(r'[*_#`]'), '');
     clean = clean.replaceAll(RegExp(
       r'[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F900}-\u{1F9FF}\u{1FA70}-\u{1FAFF}]',
       unicode: true), '');
-    return clean;
+    return clean.trim();
   }
 
   Future<void> _speakMessage(MessageModel msg) async {
@@ -643,50 +646,33 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         break;
       case 'task':
         ref.invalidate(unifiedTimelineProvider);
-        _showToast(intent);
         break;
       case 'expense':
         ref.invalidate(expensesProvider);
         ref.invalidate(expenseSummaryProvider);
         ref.invalidate(expenseAnalyticsProvider);
-        _showToast(intent);
         break;
       case 'medication':
         ref.invalidate(medicationsProvider);
         ref.invalidate(adherenceProvider);
         ref.invalidate(unifiedTimelineProvider);
-        _showToast(intent);
         break;
       case 'inventory':
         ref.invalidate(inventoryProvider);
-        _showToast(intent);
         break;
       case 'timeline':
         ref.invalidate(unifiedTimelineProvider);
-        _showToast(intent);
         break;
       case 'memory':
         ref.invalidate(memoryProvider);
-        _showToast(intent);
         break;
       case 'calendar':
       case 'shopping':
       case 'bill':
         // These are StatefulWidgets or don't have cached providers to invalidate, 
         // they fetch on initState.
-        _showToast(intent);
         break;
     }
-  }
-
-  void _showToast(String intent) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Saved to your ${intent}s!'),
-        duration: const Duration(seconds: 2),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
   }
 
   @override

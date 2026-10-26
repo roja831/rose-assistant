@@ -271,9 +271,21 @@ class Habit(Base):
     user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
     title: Mapped[str] = mapped_column(String(300))
     description: Mapped[str] = mapped_column(Text, nullable=True)
-    frequency: Mapped[str] = mapped_column(String(100), nullable=True)   # daily / weekly / custom
+    frequency: Mapped[str] = mapped_column(String(100), nullable=True)   # daily / weekly / custom / flexible / alternate_days
+    time: Mapped[str | None] = mapped_column(String(20), nullable=True)   # "06:00", "07:00"
+    days: Mapped[str | None] = mapped_column(String(100), nullable=True)  # "Monday, Wednesday, Friday"
+    target_count: Mapped[int | None] = mapped_column(Integer, nullable=True)  # e.g. 3 for "3 times a week"
+    is_flexible: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     context: Mapped[str] = mapped_column(String(200), nullable=True)     # e.g. "when leaving for college"
+    reminders_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    reminder_minutes: Mapped[int] = mapped_column(Integer, default=5)
+    reminder_channel: Mapped[str] = mapped_column(String(20), default="both")
+    call_reminders: Mapped[bool] = mapped_column(Boolean, default=True)
+    skipped_dates: Mapped[list] = mapped_column(JSON, default=list)      # ["2026-10-25"]
+    completed_dates: Mapped[list] = mapped_column(JSON, default=list)    # ["2026-10-25"]
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     user: Mapped["User"] = relationship(back_populates="habits")
 
@@ -378,6 +390,8 @@ class Task(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     completed_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    completed_occurrences: Mapped[list] = mapped_column(JSON, default=list)
+    skipped_occurrences: Mapped[list] = mapped_column(JSON, default=list)
 
     user: Mapped["User"] = relationship(back_populates="tasks")
 
@@ -419,18 +433,32 @@ class Medication(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True)
     user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(200))
-    dosage: Mapped[str] = mapped_column(String(100))
+    dosage: Mapped[str] = mapped_column(String(100))  # Summary / legacy dosage e.g. "500 mg, 2 tablets"
+    strength: Mapped[str | None] = mapped_column(String(50), nullable=True)  # e.g. "500 mg", "1000 IU"
+    dosage_form: Mapped[str | None] = mapped_column(String(50), nullable=True)  # tablet, capsule, syrup, drops, inhaler
+    dose_quantity: Mapped[str | None] = mapped_column(String(50), nullable=True)  # "1", "2", "5"
+    dose_unit: Mapped[str | None] = mapped_column(String(50), nullable=True)  # tablet, capsule, ml, drop, puff
+    route: Mapped[str | None] = mapped_column(String(50), nullable=True)  # oral, eye, ear, nasal, topical
+    site: Mapped[str | None] = mapped_column(String(50), nullable=True)  # left eye, right eye, both eyes, etc.
     time: Mapped[str] = mapped_column(String(20))
-    frequency: Mapped[str] = mapped_column(String(100))
-    days: Mapped[str] = mapped_column(String(100), nullable=True)
-    start_date: Mapped[datetime] = mapped_column(DateTime, nullable=True)
-    end_date: Mapped[datetime] = mapped_column(DateTime, nullable=True)
-    instructions: Mapped[str] = mapped_column(Text, nullable=True)
+    frequency: Mapped[str] = mapped_column(String(100))  # once daily, twice daily, weekly, alternate days, etc.
+    days: Mapped[str | None] = mapped_column(String(100), nullable=True)  # "Monday, Friday"
+    food_instruction: Mapped[str | None] = mapped_column(String(100), nullable=True)  # before food, after food, etc.
+    food_timing: Mapped[str | None] = mapped_column(String(100), nullable=True)  # "30 minutes before breakfast"
+    recurrence_rule: Mapped[str | None] = mapped_column(String(100), nullable=True)  # daily, even_dates, odd_dates, alternate_days, specific_dates
+    specific_dates: Mapped[str | None] = mapped_column(String(100), nullable=True)  # "1, 15"
+    start_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    end_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    stock_quantity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stock_unit: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
     notifications_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     call_reminders: Mapped[bool] = mapped_column(Boolean, default=True)
     reminder_minutes: Mapped[int] = mapped_column(Integer, default=5)
-    reminder_channel: Mapped[str] = mapped_column(String(20), default="both", nullable=True)  # notification / call / both / none
+    reminder_channel: Mapped[str | None] = mapped_column(String(20), default="both", nullable=True)  # notification / call / both / none
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, onupdate=datetime.utcnow)
 
     user: Mapped["User"] = relationship(foreign_keys=[user_id])
     logs: Mapped[list["MedicationLog"]] = relationship(back_populates="medication", cascade="all, delete")
@@ -441,9 +469,11 @@ class MedicationLog(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True)
     medication_id: Mapped[str] = mapped_column(String, ForeignKey("medications.id", ondelete="CASCADE"), index=True)
     user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    scheduled_time: Mapped[str | None] = mapped_column(String(50), nullable=True)
     taken_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    status: Mapped[str] = mapped_column(String(20), default="taken")  # taken, skipped
-    notes: Mapped[str] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="taken")  # taken, skipped, missed, cancelled
+    source: Mapped[str | None] = mapped_column(String(50), default="chat", nullable=True)  # chat, call, ui, auto
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     medication: Mapped["Medication"] = relationship(back_populates="logs")
     user: Mapped["User"] = relationship()
@@ -465,8 +495,12 @@ class Expense(Base):
     payment_method: Mapped[str] = mapped_column(String(50), nullable=True)
     source: Mapped[str] = mapped_column(String(30), nullable=True)  # chat / voice / manual / extraction
     linked_bill_id: Mapped[str] = mapped_column(String(100), nullable=True, index=True)
+    linked_payment_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=True, index=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    receipt_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
 
     user: Mapped["User"] = relationship(foreign_keys=[user_id])
 
@@ -479,15 +513,22 @@ class InventoryItem(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True)
     user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(200))
+    original_name: Mapped[str] = mapped_column(String(200), nullable=True)
     category: Mapped[str] = mapped_column(String(50), nullable=True)
-    status: Mapped[str] = mapped_column(String(20), default="in_stock")  # in_stock / low / out_of_stock
-    quantity: Mapped[float] = mapped_column(Float, nullable=True)
-    unit: Mapped[str] = mapped_column(String(20), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="in_stock")  # in_stock / low / out_of_stock / to_buy
+    quantity: Mapped[float] = mapped_column(Float, nullable=True)  # Home stock quantity
+    unit: Mapped[str] = mapped_column(String(30), nullable=True)
+    package_size: Mapped[str] = mapped_column(String(100), nullable=True)  # e.g. "500 ml per bottle"
+    quantity_status: Mapped[str] = mapped_column(String(30), default="specified", nullable=True)  # specified / unspecified / clarification_required
+    need_status: Mapped[str] = mapped_column(String(30), default="normal", nullable=True)  # out_of_stock / running_low / normal
     replenishment_days: Mapped[int] = mapped_column(Integer, nullable=True)
     last_restocked: Mapped[datetime] = mapped_column(DateTime, nullable=True)
-    quantity_to_buy: Mapped[float] = mapped_column(Float, nullable=True)
+    quantity_to_buy: Mapped[float] = mapped_column(Float, nullable=True)  # Shopping list purchase quantity
     min_stock_threshold: Mapped[float] = mapped_column(Float, nullable=True)
-    purchase_status: Mapped[str] = mapped_column(String(20), default="needed", nullable=True)  # needed / purchased / not_needed
+    purchase_status: Mapped[str] = mapped_column(String(20), default="needed", nullable=True)  # needed / purchased / not_needed / cancelled
+    priority: Mapped[str] = mapped_column(String(20), default="normal", nullable=True)  # low / normal / high
+    notes: Mapped[str] = mapped_column(String(500), nullable=True)
+    source: Mapped[str] = mapped_column(String(50), default="manual", nullable=True)  # ai_chat / manual / voice
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
 
@@ -529,22 +570,55 @@ class Bill(Base):
     user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(200))
     amount: Mapped[float] = mapped_column(Float)
-    due_date: Mapped[datetime] = mapped_column(DateTime)
+    amount_paid: Mapped[float] = mapped_column(Float, default=0.0)
+    remaining_balance: Mapped[float] = mapped_column(Float, default=0.0)
+    due_date: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    billing_period: Mapped[str | None] = mapped_column(String(50), nullable=True)  # e.g. "2026-11", "November 2026"
     frequency: Mapped[str] = mapped_column(String(30), default="monthly")
     category: Mapped[str] = mapped_column(String(50), nullable=True)
     provider: Mapped[str] = mapped_column(String(200), nullable=True)     # BSNL / KSEB / Jio etc.
+    status: Mapped[str] = mapped_column(String(30), default="pending")    # pending / partially_paid / paid / overdue / cancelled
     remind_day_before: Mapped[bool] = mapped_column(Boolean, default=True)
     remind_on_day: Mapped[bool] = mapped_column(Boolean, default=True)
+    advance_reminder_days: Mapped[int] = mapped_column(Integer, default=7)
     reminders_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     reminder_minutes: Mapped[int] = mapped_column(Integer, default=5)
     reminder_channel: Mapped[str] = mapped_column(String(20), default="both", nullable=True)  # notification / call / both / none
     call_reminders: Mapped[bool] = mapped_column(Boolean, default=True)
     is_paid: Mapped[bool] = mapped_column(Boolean, default=False)
     is_recurring: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_estimated: Mapped[bool] = mapped_column(Boolean, default=False)
+    recurrence_rule: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    last_generated_period: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    provider_reference: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     paid_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
+    user: Mapped["User"] = relationship(foreign_keys=[user_id])
+    payments: Mapped[list["BillPayment"]] = relationship(back_populates="bill", cascade="all, delete-orphan")
+
+
+# ─── Bill Payments (allocations of payments to bills with linked expenses) ───
+
+class BillPayment(Base):
+    __tablename__ = "bill_payments"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    bill_id: Mapped[str] = mapped_column(String, ForeignKey("bills.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    amount: Mapped[float] = mapped_column(Float)
+    payment_date: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    linked_expense_id: Mapped[str | None] = mapped_column(String, ForeignKey("expenses.id", ondelete="SET NULL"), nullable=True, index=True)
+    payment_method: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    payment_reference: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="confirmed")  # confirmed / reversed / refunded
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    bill: Mapped["Bill"] = relationship(back_populates="payments")
+    expense: Mapped["Expense | None"] = relationship(foreign_keys=[linked_expense_id])
     user: Mapped["User"] = relationship(foreign_keys=[user_id])
 
 
@@ -579,7 +653,26 @@ class MonthlyBudget(Base):
     month: Mapped[str] = mapped_column(String(10), index=True)  # YYYY-MM
     category: Mapped[str] = mapped_column(String(50), default="All")
     amount: Mapped[float] = mapped_column(Float)
+    warning_threshold: Mapped[float] = mapped_column(Float, default=0.8)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
+
+    user: Mapped["User"] = relationship(foreign_keys=[user_id])
+
+
+# ─── Daily Budgets ──────────────────────────────────────────────────────────
+
+class DailyBudget(Base):
+    __tablename__ = "daily_budgets"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    date: Mapped[str] = mapped_column(String(10), index=True)  # YYYY-MM-DD or "DEFAULT"
+    category: Mapped[str] = mapped_column(String(50), default="All")
+    amount: Mapped[float] = mapped_column(Float)
+    warning_threshold: Mapped[float] = mapped_column(Float, default=0.8)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
 
     user: Mapped["User"] = relationship(foreign_keys=[user_id])
 
@@ -736,5 +829,56 @@ class EmailActionLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
 
+    user: Mapped["User"] = relationship(foreign_keys=[user_id])
+
+
+# ─── YouTube Video Learning & Local AI Analysis ─────────────────────────────
+
+class YouTubeVideo(Base):
+    __tablename__ = "youtube_videos"
+
+    id: Mapped[str] = mapped_column(String(50), primary_key=True)  # Video ID, e.g. "dQw4w9WgXcQ"
+    user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    url: Mapped[str] = mapped_column(String(500))
+    title: Mapped[str] = mapped_column(String(500), default="YouTube Video")
+    channel: Mapped[str] = mapped_column(String(200), default="")
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=0)
+    thumbnail_url: Mapped[str] = mapped_column(String(500), default="")
+    language: Mapped[str] = mapped_column(String(20), default="en")
+
+    # Processing state
+    status: Mapped[str] = mapped_column(String(30), default="queued")  # queued, fetching_transcript, extracting_frames, analyzing_visuals, summarizing, completed, failed, cancelled
+    progress: Mapped[float] = mapped_column(Float, default=0.0)  # 0.0 to 1.0
+    progress_message: Mapped[str] = mapped_column(String(200), default="Queued for local processing...")
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # Content & Analysis
+    transcript_json: Mapped[list] = mapped_column(JSON, default=list)  # list of {"start": float, "duration": float, "text": str}
+    visual_frames_json: Mapped[list] = mapped_column(JSON, default=list)  # list of {"timestamp": int, "image_path": str, "description": str}
+    short_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    medium_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    detailed_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    key_points_json: Mapped[list] = mapped_column(JSON, default=list)  # list of str
+    study_kit_json: Mapped[dict] = mapped_column(JSON, default=dict)  # {"flashcards": [...], "mcqs": [...], "glossary": [...]}
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    user: Mapped["User"] = relationship(foreign_keys=[user_id])
+    chats: Mapped[list["YouTubeVideoChat"]] = relationship(back_populates="video", cascade="all, delete-orphan")
+
+
+class YouTubeVideoChat(Base):
+    __tablename__ = "youtube_video_chats"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    video_id: Mapped[str] = mapped_column(String(50), ForeignKey("youtube_videos.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(String, ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    question: Mapped[str] = mapped_column(Text)
+    answer: Mapped[str] = mapped_column(Text)
+    sources_json: Mapped[list] = mapped_column(JSON, default=list)  # list of {"timestamp": "02:15", "seconds": 135, "snippet": "..."}
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+    video: Mapped["YouTubeVideo"] = relationship(back_populates="chats")
     user: Mapped["User"] = relationship(foreign_keys=[user_id])
 

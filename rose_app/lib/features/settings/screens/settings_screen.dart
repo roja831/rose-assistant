@@ -8,6 +8,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
 import '../../../shared/widgets/glass_widgets.dart';
+import '../../../shared/widgets/server_config_dialog.dart';
+import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/network/api_service.dart';
 import '../../../core/services/notification_service.dart';
@@ -673,6 +675,29 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
                           const SizedBox(height: 24),
 
+                          // Server Connection
+                          const _SectionHeader(title: 'Server Connection', icon: Icons.dns_rounded),
+                          const SizedBox(height: 12),
+                          GlassCard(
+                            padding: const EdgeInsets.all(4),
+                            child: Material(
+                              color: Colors.transparent,
+                              borderRadius: BorderRadius.circular(20),
+                              child: ListTile(
+                                leading: const Icon(Icons.wifi_tethering_rounded, color: AppColors.roseBlue),
+                                title: const Text('Backend Server URL'),
+                                subtitle: Text(ApiConstants.baseUrl),
+                                trailing: const Icon(Icons.edit_rounded, size: 18, color: Colors.white70),
+                                onTap: () async {
+                                  await showServerConfigDialog(context);
+                                  setState(() {});
+                                },
+                              ),
+                            ),
+                          ),
+
+                          const SizedBox(height: 24),
+
                           // Danger zone
                           const _SectionHeader(title: 'Account', icon: Icons.manage_accounts_rounded),
                           const SizedBox(height: 12),
@@ -691,7 +716,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   ),
                                   const Divider(height: 1),
                                   ListTile(
-                                    leading: const Icon(Icons.logout_rounded, color: AppColors.error),
+                                    leading: const Icon(Icons.logout_rounded, color: Colors.orangeAccent),
                                     title: const Text('Sign Out'),
                                     subtitle: const Text('You\'ll need to log in again'),
                                     onTap: () async {
@@ -699,6 +724,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                       if (!context.mounted) return;
                                       context.go('/auth/login');
                                     },
+                                  ),
+                                  const Divider(height: 1),
+                                  ListTile(
+                                    leading: const Icon(Icons.delete_forever_rounded, color: AppColors.error),
+                                    title: const Text(
+                                      'Delete Account',
+                                      style: TextStyle(color: AppColors.error, fontWeight: FontWeight.w600),
+                                    ),
+                                    subtitle: const Text('Permanently remove your account and all data'),
+                                    onTap: _showDeleteAccountDialog,
                                   ),
                                 ],
                               ),
@@ -717,6 +752,117 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _showDeleteAccountDialog() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: true,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E2E),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(color: AppColors.error.withValues(alpha: 0.3), width: 1.5),
+        ),
+        title: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: AppColors.error.withValues(alpha: 0.15),
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(Icons.warning_amber_rounded, color: AppColors.error, size: 28),
+            ),
+            const SizedBox(width: 12),
+            const Expanded(
+              child: Text(
+                'Delete Account?',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 20,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Warning: This action is permanent and cannot be undone!',
+              style: TextStyle(
+                color: AppColors.error,
+                fontWeight: FontWeight.w600,
+                fontSize: 14,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'All your personal data, including your tasks, medications, expense records, bills, habits, message history, and settings will be permanently erased from our servers.',
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.8),
+                fontSize: 13.5,
+                height: 1.4,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(
+              'Cancel',
+              style: TextStyle(color: Colors.white.withValues(alpha: 0.7)),
+            ),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.error,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text(
+              'Delete Account',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true && mounted) {
+      try {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Deleting your account...'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        await ref.read(authStateProvider.notifier).deleteAccount();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Account successfully deleted.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        context.go('/auth/login');
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to delete account: $e'),
+            backgroundColor: AppColors.error,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    }
   }
   Widget _genderChip(String label, String value, IconData icon) {
     final isSelected = _gender == value;

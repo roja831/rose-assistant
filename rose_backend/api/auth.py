@@ -571,3 +571,57 @@ async def update_profile(
             scheduler.scheduler.remove_job(job_id)
 
     return user_to_dict(user)
+
+
+@router.delete("/account")
+async def delete_account(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Permanently delete user account and all associated personal data."""
+    from sqlalchemy import delete as sqldelete
+    import models.database as md
+    from loguru import logger
+
+    user_id = user.id
+
+    # List of models with direct user_id
+    user_models = [
+        "Expense", "BillPayment", "Bill", "MedicationLog", "Medication",
+        "CalendarEvent", "InventoryItem", "ShoppingItem", "MonthlyBudget", "DailyBudget",
+        "Memory", "SemanticMemoryIndex", "ReminderCall", "Reminder", "Habit", "TimelineEvent",
+        "Task", "Notification", "ExtractedItem", "Preference", "Profile", "Routine",
+        "ForgetfulnessPattern", "Contact", "Session"
+    ]
+
+    for model_name in user_models:
+        model = getattr(md, model_name, None)
+        if model is not None and hasattr(model, "user_id"):
+            try:
+                await db.execute(sqldelete(model).where(model.user_id == user_id))
+            except Exception as e:
+                logger.debug(f"[DELETE_ACCOUNT] Clean {model_name} failed: {e}")
+
+    # Clean conversations and messages
+    try:
+        conv_ids = (await db.execute(select(md.Conversation.id).where(md.Conversation.user_id == user_id))).scalars().all()
+        if conv_ids:
+            await db.execute(sqldelete(md.Message).where(md.Message.conversation_id.in_(conv_ids)))
+        await db.execute(sqldelete(md.Conversation).where(md.Conversation.user_id == user_id))
+    except Exception as e:
+        logger.debug(f"[DELETE_ACCOUNT] Clean conversations failed: {e}")
+
+    # Remove scheduler cron/one-off jobs for user
+    from core.scheduler.task_scheduler import scheduler
+    for job_id in [f"briefing_call_{user_id}", f"checkin_{user_id}"]:
+        if scheduler.scheduler.get_job(job_id):
+            try:
+                scheduler.scheduler.remove_job(job_id)
+            except Exception:
+                pass
+
+    # Delete User record
+    await db.delete(user)
+    await db.commit()
+
+    return {"ok": True, "message": "Account and all associated data permanently deleted."}

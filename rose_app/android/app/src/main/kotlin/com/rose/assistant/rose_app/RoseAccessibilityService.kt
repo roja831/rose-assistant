@@ -35,8 +35,7 @@ class RoseAccessibilityService : AccessibilityService(), RoseAccessibilityContro
     private val tag = "RoseAccessibility"
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    /** What ROSE just armed us to tap. NONE = never touch anything (manual use). */
-    private enum class ArmMode { NONE, SEND, SHARE_CONFIRM, VOICE_CALL, VIDEO_CALL }
+    private enum class ArmMode { NONE, SEND, SHARE_CONFIRM, VOICE_CALL, VIDEO_CALL, CALL_CONFIRM }
     private var armMode = ArmMode.NONE
     private var attempts = 0
     private var lastScanAt = 0L
@@ -97,6 +96,24 @@ class RoseAccessibilityService : AccessibilityService(), RoseAccessibilityContro
     companion object {
         @Volatile
         var lastInstance: RoseAccessibilityController? = null
+
+        /**
+         * User hardware-measured WhatsApp call button touch coordinates:
+         * Screen: 720 x 1600. Measured tap: X = 594, Y = 146.
+         */
+        const val WHATSAPP_CALL_RAW_X = 594f
+        const val WHATSAPP_CALL_RAW_Y = 146f
+        const val BASELINE_SCREEN_WIDTH = 720f
+        const val BASELINE_SCREEN_HEIGHT = 1600f
+    }
+
+    /** Return calibrated screen coordinates for WhatsApp Call icon */
+    private fun getWhatsAppCallCoordinates(isVideo: Boolean = false): Pair<Float, Float> {
+        val dm = resources.displayMetrics
+        val x = if (isVideo) (dm.widthPixels - dp(120)).toFloat() else (dm.widthPixels - dp(72)).toFloat()
+        val statusBar = statusBarHeightPx()
+        val y = (statusBar + dp(28)).toFloat() // center of 56dp action bar
+        return Pair(x, y)
     }
 
     override fun onServiceConnected() {
@@ -121,6 +138,7 @@ class RoseAccessibilityService : AccessibilityService(), RoseAccessibilityContro
     private fun maxAttempts(): Int = when (armMode) {
         ArmMode.SHARE_CONFIRM -> 30
         ArmMode.SEND -> 18
+        ArmMode.CALL_CONFIRM -> 8
         else -> 15
     }
 
@@ -348,20 +366,45 @@ class RoseAccessibilityService : AccessibilityService(), RoseAccessibilityContro
                 }
             }
             ArmMode.VOICE_CALL -> {
-                target = roots.firstNotNullOfOrNull { findCallButton(it, "voice call") }
-                if (target == null && attempts >= 3) {
-                    // Voice icon is the rightmost call button in WhatsApp's header.
-                    val dm = resources.displayMetrics
-                    val sb = statusBarHeightPx()
-                    fallback = Pair((dm.widthPixels - dp(40)).toFloat(), (sb + dp(24)).toFloat())
+                // If a confirmation dialog is already open, auto-confirm it!
+                val callDialogOk = dialogRoot?.let { findCallDialogPositiveButton(it) }
+                    ?: roots.firstNotNullOfOrNull { findCallDialogPositiveButton(it) }
+                if (callDialogOk != null) {
+                    target = callDialogOk
+                } else {
+                    target = roots.firstNotNullOfOrNull { findCallButton(it, "voice call") }
+                    if (target == null) {
+                        fallback = getWhatsAppCallCoordinates(isVideo = false)
+                    }
                 }
             }
             ArmMode.VIDEO_CALL -> {
-                target = roots.firstNotNullOfOrNull { findCallButton(it, "video call") }
-                if (target == null && attempts >= 3) {
-                    val dm = resources.displayMetrics
-                    val sb = statusBarHeightPx()
-                    fallback = Pair((dm.widthPixels - dp(104)).toFloat(), (sb + dp(24)).toFloat())
+                val callDialogOk = dialogRoot?.let { findCallDialogPositiveButton(it) }
+                    ?: roots.firstNotNullOfOrNull { findCallDialogPositiveButton(it) }
+                if (callDialogOk != null) {
+                    target = callDialogOk
+                } else {
+                    target = roots.firstNotNullOfOrNull { findCallButton(it, "video call") }
+                    if (target == null) {
+                        fallback = getWhatsAppCallCoordinates(isVideo = true)
+                    }
+                }
+            }
+            ArmMode.CALL_CONFIRM -> {
+                val callDialogOk = dialogRoot?.let { findCallDialogPositiveButton(it) }
+                    ?: roots.firstNotNullOfOrNull { findCallDialogPositiveButton(it) }
+                if (callDialogOk != null) {
+                    target = callDialogOk
+                } else {
+                    val cancelNode = dialogRoot?.let { findCancelButton(it) }
+                    if (cancelNode != null) {
+                        fallback = dialogPositivePoint(cancelNode, dialogRoot)
+                    } else if (attempts >= 5) {
+                        // No confirmation dialog appeared after ~2s; WhatsApp placed the call directly
+                        Log.i(tag, "No confirmation dialog needed; WhatsApp call initiated.")
+                        disarm()
+                        return
+                    }
                 }
             }
             ArmMode.NONE -> return
@@ -378,6 +421,12 @@ class RoseAccessibilityService : AccessibilityService(), RoseAccessibilityContro
                 Log.i(tag, "Tapped $armMode button (attempt $attempts)")
             } else {
                 Log.w(tag, "$armMode button found but tapNode failed (attempt $attempts)")
+                if (fallback != null) {
+                    tapped = dispatchTapAt(fallback.first, fallback.second)
+                    if (tapped) {
+                        Log.i(tag, "Coordinate fallback tap for $armMode at $fallback after node tap failed")
+                    }
+                }
             }
         } else if (fallback != null) {
             tapped = dispatchTapAt(fallback.first, fallback.second)
@@ -394,8 +443,23 @@ class RoseAccessibilityService : AccessibilityService(), RoseAccessibilityContro
         }
 
         if (target != null || tapped) {
+            val currentMode = armMode
+            if (armMode == ArmMode.VOICE_CALL || armMode == ArmMode.VIDEO_CALL) {
+                // WhatsApp may show a confirmation dialog ("Call Amma? [Cancel] [Call]").
+                // Transition to CALL_CONFIRM to tap the confirm button if the dialog appears.
+                armMode = ArmMode.CALL_CONFIRM
+                attempts = 0
+                lastScanAt = 0
+                mainHandler.postDelayed({ maybePressTarget() }, 400)
+                Log.i(tag, "Tapped $currentMode button, armed for CALL_CONFIRM to handle dialog")
+                return
+            } else if (armMode == ArmMode.CALL_CONFIRM) {
+                Log.i(tag, "Auto-confirmed WhatsApp call dialog (attempt $attempts, ok=$tapped)")
+                disarm()
+                return
+            }
+            Log.i(tag, "Auto-tapped $currentMode (attempt $attempts, ok=$tapped)")
             disarm()
-            Log.i(tag, "Auto-tapped $armMode (attempt $attempts, ok=$tapped)")
         }
     }
 
@@ -735,11 +799,16 @@ class RoseAccessibilityService : AccessibilityService(), RoseAccessibilityContro
     private fun findByText(node: AccessibilityNodeInfo, needle: String, desc: Boolean): AccessibilityNodeInfo? {
         if (node == null) return null
         val value = if (desc) node.contentDescription?.toString() else node.text?.toString()
-        if (value != null && value.lowercase().contains(needle.lowercase()) && node.isVisibleToUser) {
-            if (needle == "call" && value.lowercase().contains("video")) {
-                // skip video call when searching for a generic call button
-            } else {
-                return node
+        if (value != null && value.lowercase().contains(needle.lowercase())) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            val visible = node.isVisibleToUser || (!r.isEmpty && r.width() > 0 && r.height() > 0)
+            if (visible) {
+                if (needle == "call" && value.lowercase().contains("video")) {
+                    // skip video call when searching for a generic call button
+                } else {
+                    return node
+                }
             }
         }
         for (i in 0 until node.childCount) {
@@ -750,38 +819,191 @@ class RoseAccessibilityService : AccessibilityService(), RoseAccessibilityContro
         return null
     }
 
-        /** Locate WhatsApp's voice/video call icon (content-desc/text/resource-id). */
-    private fun findCallButton(root: AccessibilityNodeInfo, needle: String): AccessibilityNodeInfo? {
-        // Try multiple content-description / text variations WhatsApp has used.
-        val descVariations = if (needle.contains("video")) {
-            listOf("video call", "call video", "video", "videochat", "video chat")
-        } else {
-            listOf("voice call", "call voice", "voice", "audio call", "call")
-        }
-        for (desc in descVariations) {
-            val byDesc = findByText(root, desc, true)
-            if (byDesc != null) return firstClickableAncestorOrSelf(byDesc)
-            val byText = findByText(root, desc, false)
-            if (byText != null) return firstClickableAncestorOrSelf(byText)
-        }
+    private val CALL_DIALOG_POSITIVE_LABELS = setOf(
+        "call", "voice call", "video call", "start", "start voice call", "start video call", "ok", "okay", "yes", "continue", "confirm"
+    )
 
-        val ids = if (needle.contains("video")) listOf(
+    private fun findCallDialogPositiveButton(dialogRoot: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val callDialogIds = listOf(
+            "android:id/button1",
+            "com.whatsapp:id/ok_btn",
+            "com.whatsapp:id/positive_button",
+            "com.whatsapp:id/dialog_button_positive",
+            "com.whatsapp:id/dialog_positive_button",
+            "com.whatsapp:id/button_positive",
+            "com.whatsapp:id/confirm_button",
+            "com.whatsapp:id/btn_call",
+            "com.whatsapp:id/call_button"
+        )
+        findById(dialogRoot, callDialogIds)?.let {
+            return firstClickableAncestorOrSelf(it)
+        }
+        findByExactText(dialogRoot, CALL_DIALOG_POSITIVE_LABELS, false)?.let { return firstClickableAncestorOrSelf(it) }
+        findByExactText(dialogRoot, CALL_DIALOG_POSITIVE_LABELS, true)?.let { return firstClickableAncestorOrSelf(it) }
+
+        val negative = findCancelButton(dialogRoot)
+        if (negative != null) {
+            val container = negative.parent
+            if (container != null && container.childCount in 2..6) {
+                for (i in 0 until container.childCount) {
+                    val child = container.getChild(i) ?: continue
+                    if (child == negative) continue
+                    val label = dialogLabel(child)
+                    val vid = (child.viewIdResourceName ?: "").lowercase()
+                    if (vid.contains("button1") || vid.contains("positive") || vid.contains("call") || vid.contains("ok") || label in CALL_DIALOG_POSITIVE_LABELS) {
+                        return firstClickableAncestorOrSelf(child)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun hasCallPositiveLabel(node: AccessibilityNodeInfo): Boolean {
+        if (dialogLabel(node) in CALL_DIALOG_POSITIVE_LABELS) return true
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            if (dialogLabel(child) in CALL_DIALOG_POSITIVE_LABELS) return true
+        }
+        return false
+    }
+
+    /** Locate WhatsApp's voice/video call icon (content-desc/text/resource-id). */
+    private fun findCallButton(root: AccessibilityNodeInfo, needle: String): AccessibilityNodeInfo? {
+        val isVideo = needle.contains("video")
+        
+        // 1. By ID first (modern + legacy WhatsApp)
+        val ids = if (isVideo) listOf(
+            "com.whatsapp:id/menuitem_video_call",
+            "com.whatsapp:id/action_video_call",
             "com.whatsapp:id/video_call",
             "com.whatsapp:id/call_video",
             "com.whatsapp:id/video_call_button",
             "com.whatsapp:id/action_call_video",
+            "com.whatsapp:id/btn_video_call",
             "com.whatsapp:id/conversational_bottom_bar_call_button",
             "com.whatsapp:id/call_button"
         ) else listOf(
+            "com.whatsapp:id/menuitem_call",
+            "com.whatsapp:id/menuitem_voice_call",
+            "com.whatsapp:id/action_call",
+            "com.whatsapp:id/action_call_voice",
             "com.whatsapp:id/voice_call",
             "com.whatsapp:id/call_voice",
             "com.whatsapp:id/voice_call_button",
-            "com.whatsapp:id/action_call_voice",
+            "com.whatsapp:id/voice_call_btn",
+            "com.whatsapp:id/btn_call",
+            "com.whatsapp:id/call",
             "com.whatsapp:id/conversational_bottom_bar_call_button",
             "com.whatsapp:id/call_button"
         )
         val byId = findById(root, ids)
-        return byId?.let { firstClickableAncestorOrSelf(it) }
+        if (byId != null) return firstClickableAncestorOrSelf(byId)
+
+        // 2. By contentDescription / text in header
+        val descVariations = if (isVideo) {
+            listOf("video call", "call video", "video", "videochat", "video chat", "start video call")
+        } else {
+            listOf("voice call", "call voice", "audio call", "start voice call", "call", "voice")
+        }
+        for (desc in descVariations) {
+            val byDesc = findByText(root, desc, true)
+            if (byDesc != null) {
+                if (desc in setOf("call", "voice") && !isInHeader(byDesc)) {
+                    continue
+                }
+                return firstClickableAncestorOrSelf(byDesc)
+            }
+            val byText = findByText(root, desc, false)
+            if (byText != null) {
+                if (desc in setOf("call", "voice") && !isInHeader(byText)) {
+                    continue
+                }
+                return firstClickableAncestorOrSelf(byText)
+            }
+        }
+
+        // 3. Header inspection fallback
+        val headerNode = findHeaderCallNode(root, isVideo)
+        if (headerNode != null) return firstClickableAncestorOrSelf(headerNode)
+
+        // 4. Structural scan of top right action items in toolbar
+        val actionButtons = findTopHeaderActionButtons(root)
+        if (actionButtons.isNotEmpty()) {
+            if (isVideo) {
+                return firstClickableAncestorOrSelf(actionButtons.first())
+            } else {
+                // If 3 buttons [Video, Voice, Overflow], voice is index 1
+                // If 2 buttons [Voice, Overflow], voice is index 0
+                val targetIndex = if (actionButtons.size >= 3) 1 else 0
+                return firstClickableAncestorOrSelf(actionButtons[targetIndex])
+            }
+        }
+
+        return null
+    }
+
+    private fun findTopHeaderActionButtons(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
+        val dm = resources.displayMetrics
+        val screenH = dm.heightPixels
+        val screenW = dm.widthPixels
+        val buttons = ArrayList<AccessibilityNodeInfo>()
+
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (!rect.isEmpty && rect.centerY() < screenH * 0.22f && rect.centerX() > screenW * 0.45f) {
+                val clickable = node.isClickable || node.actionList?.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK) == true
+                if (clickable && rect.width() in dp(20)..dp(90) && rect.height() in dp(20)..dp(90)) {
+                    buttons.add(node)
+                }
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i))
+            }
+        }
+        walk(root)
+        buttons.sortBy {
+            val r = Rect()
+            it.getBoundsInScreen(r)
+            r.centerX()
+        }
+        return buttons
+    }
+
+    private fun isInHeader(node: AccessibilityNodeInfo): Boolean {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.isEmpty) return false
+        val screenH = resources.displayMetrics.heightPixels
+        return rect.centerY() < screenH * 0.20f
+    }
+
+    private fun findHeaderCallNode(root: AccessibilityNodeInfo, isVideo: Boolean): AccessibilityNodeInfo? {
+        val rect = Rect()
+        root.getBoundsInScreen(rect)
+        val screenH = resources.displayMetrics.heightPixels
+        val inHeader = rect.centerY() < screenH * 0.20f
+
+        val vid = (root.viewIdResourceName ?: "").lowercase()
+        val desc = (root.contentDescription?.toString() ?: "").lowercase()
+        val text = (root.text?.toString() ?: "").lowercase()
+
+        val matchesCall = (vid.contains("call") || desc.contains("call") || text.contains("call"))
+        val matchesVideo = (vid.contains("video") || desc.contains("video") || text.contains("video"))
+
+        if (inHeader && root.isVisibleToUser) {
+            if (isVideo && matchesCall && matchesVideo) return root
+            if (!isVideo && matchesCall && !matchesVideo) return root
+        }
+
+        for (i in 0 until root.childCount) {
+            val child = root.getChild(i) ?: continue
+            val found = findHeaderCallNode(child, isVideo)
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -830,12 +1052,12 @@ class RoseAccessibilityService : AccessibilityService(), RoseAccessibilityContro
     private fun findById(node: AccessibilityNodeInfo, ids: List<String>): AccessibilityNodeInfo? {
         if (node == null) return null
         val vid = node.viewIdResourceName
-        // Visibility matters: an AlertDialog that WhatsApp has already dismissed
-        // can keep its `android:id/button1` / `button2` nodes in the window tree.
-        // Those invisible leftovers are what made ROSE mistake a plain chat for a
-        // dialog and fire a stray tap into it.
-        if (vid != null && ids.any { it.equals(vid, ignoreCase = true) } && node.isVisibleToUser) {
-            return node
+        if (vid != null && ids.any { it.equals(vid, ignoreCase = true) }) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (node.isVisibleToUser || (!r.isEmpty && r.width() > 0 && r.height() > 0)) {
+                return node
+            }
         }
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue

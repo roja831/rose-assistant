@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../../shared/widgets/glass_widgets.dart';
 import '../../../shared/widgets/module_scaffold.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/network/api_service.dart';
 import '../../../core/constants/app_constants.dart';
+import '../../chat/providers/chat_provider.dart';
 
 /// A saved contact alias learned by the proactive agent (e.g. "brother" -> +91...).
 class SavedContact {
@@ -42,14 +44,27 @@ class _ContactsScreenState extends State<ContactsScreen> {
   List<SavedContact> _contacts = [];
   bool _loading = true;
   String? _error;
+  StreamSubscription? _domainChanges;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _domainChanges = ChatIntentBroadcaster.instance.stream.listen((module) {
+      if (module == 'contacts' || module == 'contact' || module == 'MANAGE_CONTACT') {
+        _load();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _domainChanges?.cancel();
+    super.dispose();
   }
 
   Future<void> _load() async {
+    if (!mounted) return;
     setState(() {
       _loading = true;
       _error = null;
@@ -89,6 +104,13 @@ class _ContactsScreenState extends State<ContactsScreen> {
       title: 'Saved Contacts',
       icon: Icons.book_rounded,
       accentColor: const Color(0xFF0984E3),
+      actions: [
+        IconButton(
+          icon: const Icon(Icons.refresh_rounded, color: Colors.white70),
+          tooltip: 'Refresh contacts',
+          onPressed: _load,
+        ),
+      ],
       children: [
         GlassCard(
           padding: const EdgeInsets.all(16),

@@ -5,8 +5,8 @@ import calendar
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete as sqldelete
-from models.database import get_db, Expense, MonthlyBudget, User
+from sqlalchemy import select, or_, delete as sqldelete
+from models.database import get_db, Expense, MonthlyBudget, DailyBudget, User
 from api.auth import get_current_user
 from core.services.record_resolver import RecordResolver  # type: ignore
 from api.websocket import broadcast_domain_change
@@ -51,7 +51,9 @@ async def get_expenses(
             "category": e.category,
             "description": e.description,
             "spent_at": e.date.isoformat(),
-            "created_at": e.created_at.isoformat()
+            "created_at": e.created_at.isoformat(),
+            "linked_bill_id": e.linked_bill_id,
+            "linked_payment_id": getattr(e, "linked_payment_id", None),
         }
         for e in expenses
     ]
@@ -337,6 +339,105 @@ async def delete_budget(
     await broadcast_domain_change(user.id, "expense", "budget_deleted", budget_id, budget.category)
     return {"ok": True}
 
+@router.get("/budgets/daily")
+async def get_daily_budgets(
+    date: str | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    query = select(DailyBudget).where(DailyBudget.user_id == user.id)
+    if date:
+        query = query.where(DailyBudget.date == date)
+    query = query.order_by(DailyBudget.date.desc())
+    
+    result = await db.execute(query)
+    budgets = result.scalars().all()
+    
+    return [
+        {
+            "id": b.id,
+            "date": b.date,
+            "category": b.category,
+            "amount": b.amount,
+            "warning_threshold": getattr(b, "warning_threshold", 0.8),
+            "created_at": b.created_at.isoformat() if b.created_at else None,
+        }
+        for b in budgets
+    ]
+
+@router.post("/budgets/daily", status_code=201)
+async def set_daily_budget(
+    data: dict,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    target_date = data.get("date") or "DEFAULT"
+    category = data.get("category") or "All"
+    amount = float(data.get("amount", 0.0))
+    warning_threshold = float(data.get("warning_threshold", 0.8))
+
+    result = await db.execute(
+        select(DailyBudget).where(
+            DailyBudget.user_id == user.id,
+            DailyBudget.date == target_date,
+            DailyBudget.category == category
+        )
+    )
+    existing = result.scalar_one_or_none()
+    if existing:
+        existing.amount = amount
+        existing.warning_threshold = warning_threshold
+        existing.updated_at = datetime.utcnow()
+        await db.commit()
+        await db.refresh(existing)
+        await broadcast_domain_change(user.id, "expense", "daily_budget_updated", existing.id, existing.category)
+        return {
+            "id": existing.id,
+            "date": existing.date,
+            "category": existing.category,
+            "amount": existing.amount,
+            "warning_threshold": existing.warning_threshold,
+            "created_at": existing.created_at.isoformat() if existing.created_at else None,
+        }
+
+    budget = DailyBudget(
+        id=str(uuid.uuid4()),
+        user_id=user.id,
+        date=target_date,
+        category=category,
+        amount=amount,
+        warning_threshold=warning_threshold,
+    )
+    db.add(budget)
+    await db.commit()
+    await db.refresh(budget)
+    await broadcast_domain_change(user.id, "expense", "daily_budget_created", budget.id, budget.category)
+
+    return {
+        "id": budget.id,
+        "date": budget.date,
+        "category": budget.category,
+        "amount": budget.amount,
+        "warning_threshold": budget.warning_threshold,
+        "created_at": budget.created_at.isoformat() if budget.created_at else None,
+    }
+
+@router.delete("/budgets/daily/{budget_id}", status_code=204)
+async def delete_daily_budget(
+    budget_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(select(DailyBudget).where(DailyBudget.id == budget_id, DailyBudget.user_id == user.id))
+    budget = result.scalar_one_or_none()
+    if not budget:
+        raise HTTPException(status_code=404, detail="Daily budget not found")
+
+    await db.execute(sqldelete(DailyBudget).where(DailyBudget.id == budget_id))
+    await db.commit()
+    await broadcast_domain_change(user.id, "expense", "daily_budget_deleted", budget_id, budget.category)
+    return {"ok": True}
+
 @router.get("/analytics")
 async def get_expense_analytics(
     user: User = Depends(get_current_user),
@@ -412,12 +513,34 @@ async def get_expense_analytics(
             "daily_budget": daily_budget,
             "today_actual": round(today_actual, 2),
         })
+
+    # Explicit Daily Budget
+    today_str = now.strftime("%Y-%m-%d")
+    daily_b_result = await db.execute(
+        select(DailyBudget).where(
+            DailyBudget.user_id == user.id,
+            or_(DailyBudget.date == today_str, DailyBudget.date == "DEFAULT")
+        ).order_by(DailyBudget.date.desc())
+    )
+    daily_b = daily_b_result.scalars().first()
+    today_spent = sum(e.amount for e in all_expenses if e.date >= today_start)
+    daily_limit = daily_b.amount if daily_b else (round(budgets[0].amount / days_in_month, 2) if budgets and days_in_month > 0 else 0.0)
+
+    daily_budget_info = {
+        "amount": daily_limit,
+        "spent": round(today_spent, 2),
+        "remaining": round(daily_limit - today_spent, 2) if daily_limit > 0 else 0.0,
+        "percentage_used": round((today_spent / daily_limit) * 100, 1) if daily_limit > 0 else 0.0,
+        "over_budget": today_spent > daily_limit if daily_limit > 0 else False,
+        "is_set": daily_b is not None,
+    }
         
     return {
         "daily_totals": daily_totals,
         "monthly_totals": monthly_totals,
         "category_breakdown": category_breakdown,
         "budget_vs_actual": budget_vs_actual,
+        "daily_budget": daily_budget_info,
         "days_in_month": days_in_month,
         "month": month_key
     }
