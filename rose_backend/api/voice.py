@@ -264,13 +264,22 @@ async def get_call_intro(
     ai_name = user.ai_name or "Rose"
 
     if briefing:
-        # Briefing mode: pull pending tasks sorted by due date and read them out
+        # Briefing mode: pull pending tasks, reminders, and daily habits/routines
         from sqlalchemy import select, asc
-        from models.database import Task, Reminder, Medication
+        from models.database import Task, Reminder, Medication, Habit, TimelineEvent
+        from zoneinfo import ZoneInfo
+        user_tz = ZoneInfo(getattr(user, "timezone", None) or "Asia/Kolkata")
+
+        def _to_local_time(dt_val: _dt | None, fmt: str = '%I:%M %p') -> str:
+            if not dt_val:
+                return ""
+            if dt_val.tzinfo is None:
+                dt_utc = dt_val.replace(tzinfo=_tz.utc)
+            else:
+                dt_utc = dt_val.astimezone(_tz.utc)
+            return dt_utc.astimezone(user_tz).strftime(fmt)
 
         # Collect all pending tasks due today or overdue
-        from datetime import datetime as _dt, timezone as _tz
-        now = _dt.now(_tz.utc)
         tasks_res = await db.execute(
             select(Task)
             .where(Task.user_id == user.id, Task.status != "completed")
@@ -288,12 +297,27 @@ async def get_call_intro(
         )
         reminders = reminders_res.scalars().all()
 
+        # Grab today's active habits and routines
+        habits_res = await db.execute(
+            select(Habit).where(Habit.user_id == user.id, Habit.is_active == True)
+        )
+        habits = habits_res.scalars().all()
+
+        routines_res = await db.execute(
+            select(TimelineEvent).where(
+                TimelineEvent.user_id == user.id,
+                TimelineEvent.type == "routine",
+                TimelineEvent.status != "cancelled",
+            )
+        )
+        routines = routines_res.scalars().all()
+
         task_lines = []
         for t in pending_tasks:
             due = ""
             if t.deadline:
                 try:
-                    due = f" — due {t.deadline.strftime('%a %b %d')}"
+                    due = f" — due {_to_local_time(t.deadline, '%a %b %d')}"
                 except Exception:
                     due = ""
             task_lines.append(f"- {t.title}{due}")
@@ -303,24 +327,43 @@ async def get_call_intro(
             at = ""
             if r.time:
                 try:
-                    at = f" at {r.time.strftime('%I:%M %p')}"
+                    at = f" at {_to_local_time(r.time)}"
                 except Exception:
                     at = ""
             rem_lines.append(f"- {r.title}{at}")
 
+        habit_lines = []
+        for h in habits:
+            h_time_str = ""
+            if h.time:
+                try:
+                    hr, mn = map(int, h.time.split(":"))
+                    h_time_str = f" at {_dt(2000, 1, 1, hr, mn).strftime('%I:%M %p')}"
+                except Exception:
+                    h_time_str = f" at {h.time}"
+            habit_lines.append(f"- {h.title}{h_time_str}")
+
+        for rt in routines:
+            if not any(h.title.lower() == rt.title.lower() for h in habits):
+                rt_time_str = f" at {_to_local_time(rt.start_time)}" if rt.start_time else ""
+                habit_lines.append(f"- {rt.title}{rt_time_str}")
+
         tasks_str = "\n".join(task_lines) if task_lines else "No pending tasks."
         rems_str = "\n".join(rem_lines) if rem_lines else "No reminders."
+        habits_str = "\n".join(habit_lines) if habit_lines else "No scheduled habits or routines."
 
         briefing_prompt = (
             f"You are {ai_name} calling {user_name} for their daily briefing.\n"
             f"Here are their pending tasks:\n{tasks_str}\n\n"
-            f"And their active reminders:\n{rems_str}\n\n"
+            f"Active reminders:\n{rems_str}\n\n"
+            f"Scheduled habits and routines for today:\n{habits_str}\n\n"
             f"RULES:\n"
-            f"- Greet them warmly then read the tasks in order by due date.\n"
+            f"- Greet them warmly and provide a concise, pleasant summary of today's schedule (tasks, reminders, and habits/routines).\n"
             f"- Speak naturally, as if on a phone call. No markdown, no bullet points.\n"
-            f"- After reading tasks, ask: 'Is there anything you'd like to mark as done or remove?'\n"
-            f"- Keep the briefing under 4 sentences.\n"
-            f"- If there are no tasks say: 'You're all clear today! Anything new to add?'"
+            f"- Mention reminder or routine times accurately.\n"
+            f"- After reading, ask: 'Is there anything you would like to mark as done or update?'\n"
+            f"- Keep the briefing under 5 sentences.\n"
+            f"- If there are no items say: 'You are completely caught up today! Anything new you would like to add?'"
         )
         intro = await _llm.chat(
             messages=[{"role": "user", "content": briefing_prompt}],
@@ -1195,16 +1238,32 @@ async def get_call_checklist(
       * Habits ARE included if user set a reminder for it.
     """
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
-    from sqlalchemy import select, and_, or_
+    from sqlalchemy import select, and_, or_, func
+    from zoneinfo import ZoneInfo
     from models.database import (
-        Task, Medication, MedicationLog, Bill, CalendarEvent, Reminder, TimelineEvent
+        Task, Medication, MedicationLog, Bill, CalendarEvent, Reminder, TimelineEvent, Habit, Routine
     )
 
+    user_tz = ZoneInfo(getattr(user, "timezone", None) or "Asia/Kolkata")
     now = _dt.utcnow()
-    now_local = _dt.now()
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    today_end = today_start + _td(days=1)
+    now_local = _dt.now(user_tz)
     today_local = now_local.date()
+
+    # UTC day boundaries corresponding to user's local day
+    today_local_start = _dt.combine(today_local, _dt.min.time(), tzinfo=user_tz)
+    today_local_end = today_local_start + _td(days=1)
+    today_start = today_local_start.astimezone(_tz.utc).replace(tzinfo=None)
+    today_end = today_local_end.astimezone(_tz.utc).replace(tzinfo=None)
+
+    def to_local_time_str(dt_val: _dt | None, fmt: str = '%I:%M %p') -> str:
+        if not dt_val:
+            return ""
+        if dt_val.tzinfo is None:
+            dt_utc = dt_val.replace(tzinfo=_tz.utc)
+        else:
+            dt_utc = dt_val.astimezone(_tz.utc)
+        return dt_utc.astimezone(user_tz).strftime(fmt)
+
     items = []
 
     if call_type == "check_in":
@@ -1258,7 +1317,7 @@ async def get_call_checklist(
         for t in tasks:
             sub = f"Priority: {t.priority.capitalize()}"
             if t.deadline:
-                sub += f" • Due {t.deadline.strftime('%b %d')}"
+                sub += f" • Due {to_local_time_str(t.deadline, '%b %d')}"
             items.append({
                 "id": t.id,
                 "source": "task",
@@ -1283,7 +1342,7 @@ async def get_call_checklist(
                 "source": "bill",
                 "category": "Bill",
                 "title": b.name,
-                "subtitle": f"Due {b.due_date.strftime('%b %d')} - Rs. {b.amount:g}",
+                "subtitle": f"Due {to_local_time_str(b.due_date, '%b %d')} - Rs. {b.amount:g}",
                 "completed": False,
             })
 
@@ -1306,7 +1365,7 @@ async def get_call_checklist(
                 "source": "calendar_event",
                 "category": cat,
                 "title": ev.title,
-                "subtitle": ev.date.strftime('%b %d at %I:%M %p') if ev.date else "Upcoming",
+                "subtitle": to_local_time_str(ev.date, '%b %d at %I:%M %p') if ev.date else "Upcoming",
                 "completed": False,
             })
 
@@ -1325,11 +1384,66 @@ async def get_call_checklist(
                 "source": "reminder",
                 "category": "Reminder",
                 "title": r.title,
-                "subtitle": r.time.strftime('%I:%M %p') if r.time else "Reminder",
+                "subtitle": to_local_time_str(r.time) if r.time else "Reminder",
                 "completed": False,
             })
 
-        # 6. NOTE: Habits are explicitly excluded from check-in calls per specification!
+        # 6. Routines and Habits scheduled for today
+        habits_stmt = select(Habit).where(
+            Habit.user_id == user.id,
+            Habit.is_active == True,
+        ).order_by(Habit.time.asc().nulls_last())
+        all_habits = (await db.execute(habits_stmt)).scalars().all()
+
+        today_iso = today_local.isoformat()
+        today_weekday = today_local.strftime("%A").lower()
+
+        for h in all_habits:
+            is_due_today = True
+            if h.days:
+                days_lower = h.days.lower()
+                is_due_today = today_weekday in days_lower or "daily" in days_lower or "every" in days_lower
+            if is_due_today:
+                is_done = today_iso in (h.completed_dates or [])
+                h_time_sub = ""
+                if h.time:
+                    try:
+                        hr, mn = map(int, h.time.split(":"))
+                        h_time_sub = _dt(2000, 1, 1, hr, mn).strftime("%I:%M %p")
+                    except Exception:
+                        h_time_sub = h.time
+                sub_parts = []
+                if h_time_sub:
+                    sub_parts.append(f"Scheduled at {h_time_sub}")
+                if h.frequency and h.frequency.lower() != "daily":
+                    sub_parts.append(h.frequency.capitalize())
+                items.append({
+                    "id": h.id,
+                    "source": "habit",
+                    "category": "Habit",
+                    "title": h.title,
+                    "subtitle": " • ".join(sub_parts) if sub_parts else "Daily Habit",
+                    "completed": is_done,
+                })
+
+        routines_stmt = select(TimelineEvent).where(
+            TimelineEvent.user_id == user.id,
+            TimelineEvent.type == "routine",
+            TimelineEvent.status != "cancelled",
+        ).order_by(TimelineEvent.start_time.asc().nulls_last())
+        all_routines = (await db.execute(routines_stmt)).scalars().all()
+
+        for rt in all_routines:
+            if not any(it["title"].lower() == rt.title.lower() for it in items):
+                rt_sub = to_local_time_str(rt.start_time)
+                items.append({
+                    "id": rt.id,
+                    "source": "timeline_event",
+                    "category": "Routine",
+                    "title": rt.title,
+                    "subtitle": f"Routine • {rt_sub}" if rt_sub else "Daily Routine",
+                    "completed": rt.status == "completed",
+                })
 
         # Speech script generation for check_in
         user_name = user.user_nickname or user.full_name or "there"
@@ -1340,7 +1454,8 @@ async def get_call_checklist(
             task_names = [it['title'] for it in items if it['category'] == 'Task']
             bill_names = [f"{it['title']} ({it['subtitle']})" for it in items if it['category'] == 'Bill']
             bday_names = [it['title'] for it in items if it['category'] == 'Birthday']
-            other_names = [it['title'] for it in items if it['category'] in ('Calendar', 'Reminder')]
+            rem_names = [f"{it['title']} ({it['subtitle']})" for it in items if it['category'] == 'Reminder']
+            habit_names = [f"{it['title']} ({it['subtitle']})" for it in items if it['category'] in ('Habit', 'Routine')]
 
             details = []
             if med_names:
@@ -1351,8 +1466,10 @@ async def get_call_checklist(
                 details.append(f"Upcoming bills: {', '.join(bill_names)}.")
             if bday_names:
                 details.append(f"Upcoming birthdays: {', '.join(bday_names)}.")
-            if other_names:
-                details.append(f"Reminders: {', '.join(other_names[:3])}.")
+            if rem_names:
+                details.append(f"Reminders: {', '.join(rem_names[:3])}.")
+            if habit_names:
+                details.append(f"Routines and habits for today: {', '.join(habit_names[:3])}.")
 
             speech_script = (
                 f"Hello {user_name}, this is your daily check-in call. "
@@ -1405,7 +1522,7 @@ async def get_call_checklist(
                     "source": "bill",
                     "category": "Bill",
                     "title": b.name,
-                    "subtitle": f"Due {b.due_date.strftime('%b %d')} - Rs. {b.amount:g}",
+                    "subtitle": f"Due {to_local_time_str(b.due_date, '%b %d')} - Rs. {b.amount:g}",
                     "completed": b.is_paid,
                 })
             # Check CalendarEvent
@@ -1417,7 +1534,7 @@ async def get_call_checklist(
                     "source": "calendar_event",
                     "category": cat,
                     "title": ev.title,
-                    "subtitle": ev.date.strftime('%b %d at %I:%M %p') if ev.date else "Upcoming",
+                    "subtitle": to_local_time_str(ev.date, '%b %d at %I:%M %p') if ev.date else "Upcoming",
                     "completed": False,
                 })
             # Check Reminder
@@ -1428,7 +1545,7 @@ async def get_call_checklist(
                     "source": "reminder",
                     "category": "Reminder",
                     "title": r.title,
-                    "subtitle": r.time.strftime('%I:%M %p') if r.time else "Reminder",
+                    "subtitle": to_local_time_str(r.time) if r.time else "Reminder",
                     "completed": r.status == "completed",
                 })
             # Check TimelineEvent / Habit / Routine
@@ -1440,19 +1557,25 @@ async def get_call_checklist(
                     "source": "timeline_event",
                     "category": cat,
                     "title": te.title,
-                    "subtitle": te.start_time.strftime('%I:%M %p') if te.start_time else "Scheduled",
+                    "subtitle": to_local_time_str(te.start_time) if te.start_time else "Scheduled",
                     "completed": te.status == "completed",
                 })
             else:
-                from models.database import Habit, Routine
                 h = await db.get(Habit, item_id)
                 if h and h.user_id == user.id:
+                    h_sub = h.frequency or "Habit"
+                    if h.time:
+                        try:
+                            hr, mn = map(int, h.time.split(":"))
+                            h_sub = f"Scheduled at {_dt(2000, 1, 1, hr, mn).strftime('%I:%M %p')}"
+                        except Exception:
+                            pass
                     items.append({
                         "id": h.id,
                         "source": "habit",
                         "category": "Habit",
                         "title": h.title,
-                        "subtitle": h.frequency or "Habit",
+                        "subtitle": h_sub,
                         "completed": False,
                     })
                 r_obj = await db.get(Routine, item_id)
@@ -1460,18 +1583,17 @@ async def get_call_checklist(
                     items.append({
                         "id": r_obj.id,
                         "source": "routine",
-                        "category": "Habit",
+                        "category": "Routine",
                         "title": r_obj.title,
                         "subtitle": r_obj.schedule or "Routine",
                         "completed": False,
                     })
 
         # Also search for any active items (reminders, tasks, medications, habits/routines) in the surrounding time window (-15m to +45m)
-        now_local = _dt.now()
         rem_win_start = now - _td(minutes=15)
         rem_win_end = now + _td(minutes=45)
-        local_win_start = now_local - _td(minutes=15)
-        local_win_end = now_local + _td(minutes=45)
+        local_win_start = now_local.replace(tzinfo=None) - _td(minutes=15)
+        local_win_end = now_local.replace(tzinfo=None) + _td(minutes=45)
 
         # 1. Other reminders in this window
         co_stmt = select(Reminder).where(
@@ -1488,7 +1610,7 @@ async def get_call_checklist(
                     "source": "reminder",
                     "category": "Reminder",
                     "title": cr.title,
-                    "subtitle": cr.time.strftime('%I:%M %p') if cr.time else "Reminder",
+                    "subtitle": to_local_time_str(cr.time) if cr.time else "Reminder",
                     "completed": cr.status == "completed",
                 })
 
@@ -1510,7 +1632,7 @@ async def get_call_checklist(
                     "source": "task",
                     "category": "Task",
                     "title": ct.title,
-                    "subtitle": f"Priority: {ct.priority.capitalize()} • Due {ct.deadline.strftime('%I:%M %p') if ct.deadline else ''}",
+                    "subtitle": f"Priority: {ct.priority.capitalize()} • Due {to_local_time_str(ct.deadline) if ct.deadline else ''}",
                     "completed": ct.status == "completed",
                 })
 
@@ -1532,7 +1654,7 @@ async def get_call_checklist(
         for m in all_meds:
             if m.id in taken_med_ids or any(it['id'] == m.id for it in items):
                 continue
-            if not is_medication_due_on(m, now_local.date()):
+            if not is_medication_due_on(m, today_local):
                 continue
             if m.time:
                 try:
@@ -1542,7 +1664,7 @@ async def get_call_checklist(
                         t_parts = dt_str.split(":")
                         m_hour = int(t_parts[0])
                         m_min = int(t_parts[1]) if len(t_parts) > 1 else 0
-                        m_dt_local = now_local.replace(hour=m_hour, minute=m_min, second=0, microsecond=0)
+                        m_dt_local = now_local.replace(hour=m_hour, minute=m_min, second=0, microsecond=0).replace(tzinfo=None)
                         if local_win_start <= m_dt_local <= local_win_end:
                             matched_dose = True
                             break
@@ -1583,7 +1705,7 @@ async def get_call_checklist(
             if te.start_time:
                 in_win = (rem_win_start <= te.start_time <= rem_win_end) or (local_win_start <= te.start_time <= local_win_end)
                 if not in_win and ((te.type or "").lower() == "routine" or getattr(te, "recurrence", "") == "daily"):
-                    te_today_local = now_local.replace(hour=te.start_time.hour, minute=te.start_time.minute, second=0, microsecond=0)
+                    te_today_local = now_local.replace(hour=te.start_time.hour, minute=te.start_time.minute, second=0, microsecond=0).replace(tzinfo=None)
                     if local_win_start <= te_today_local <= local_win_end:
                         in_win = True
                 if in_win:
@@ -1593,7 +1715,7 @@ async def get_call_checklist(
                         "source": "timeline_event",
                         "category": cat,
                         "title": te.title,
-                        "subtitle": te.start_time.strftime('%I:%M %p') if te.start_time else "Scheduled",
+                        "subtitle": to_local_time_str(te.start_time) if te.start_time else "Scheduled",
                         "completed": False,
                     })
 
@@ -1617,7 +1739,7 @@ async def get_call_checklist(
                     "source": "calendar_event",
                     "category": cat,
                     "title": cev.title,
-                    "subtitle": cev.date.strftime('%I:%M %p') if cev.date else "Upcoming",
+                    "subtitle": to_local_time_str(cev.date) if cev.date else "Upcoming",
                     "completed": False,
                 })
 
@@ -1679,7 +1801,7 @@ async def get_call_checklist(
                         "source": "reminder",
                         "category": "Reminder",
                         "title": matched_rem.title,
-                        "subtitle": matched_rem.time.strftime('%I:%M %p') if matched_rem.time else "Reminder",
+                        "subtitle": to_local_time_str(matched_rem.time) if matched_rem.time else "Reminder",
                         "completed": False,
                     })
 
@@ -1721,9 +1843,10 @@ async def get_call_checklist(
                         "source": "bill",
                         "category": "Bill",
                         "title": matched_bill.name,
-                        "subtitle": f"Due {matched_bill.due_date.strftime('%b %d')} - Rs. {matched_bill.amount:g}",
+                        "subtitle": f"Due {to_local_time_str(matched_bill.due_date, '%b %d')} - Rs. {matched_bill.amount:g}",
                         "completed": False,
                     })
+
 
             if not items:
                 # Create a persistent scheduled Reminder in database
@@ -1940,19 +2063,47 @@ async def complete_checklist_item(
             return {"ok": True, "message": f"Event '{c.title}' marked as completed"}
 
     elif source in ("timeline_event", "routine", "habit"):
+        from zoneinfo import ZoneInfo
+        user_tz = ZoneInfo(getattr(user, "timezone", None) or "Asia/Kolkata")
+        today_iso = datetime.now(user_tz).date().isoformat()
+
         te = await db.get(TimelineEvent, item_id)
         if te and te.user_id == user.id:
             te.status = "completed"
             scheduler.cancel_entity_jobs("timeline_event", item_id)
+            # If this timeline event represents a routine/habit, also mark the Habit record completed today
+            from models.database import Habit
+            h_stmt = select(Habit).where(
+                Habit.user_id == user.id,
+                Habit.title.ilike(f"%{te.title}%")
+            )
+            for m_h in (await db.execute(h_stmt)).scalars().all():
+                c_dates = list(set((m_h.completed_dates or []) + [today_iso]))
+                m_h.completed_dates = c_dates
             await db.commit()
             await broadcast_domain_change(user.id, "timeline", "updated", item_id)
-            return {"ok": True, "message": f"Timeline event '{te.title}' marked as completed"}
+            await broadcast_domain_change(user.id, "habits", "updated", item_id)
+            return {"ok": True, "message": f"Routine '{te.title}' marked as completed"}
+
         from models.database import Habit, Routine
         h = await db.get(Habit, item_id)
         if h and h.user_id == user.id:
+            c_dates = list(set((h.completed_dates or []) + [today_iso]))
+            h.completed_dates = c_dates
             scheduler.cancel_entity_jobs("habit", item_id)
+            # Also mark any mirrored TimelineEvent routine completed
+            te_stmt = select(TimelineEvent).where(
+                TimelineEvent.user_id == user.id,
+                TimelineEvent.type == "routine",
+                TimelineEvent.title.ilike(f"%{h.title}%")
+            )
+            for m_te in (await db.execute(te_stmt)).scalars().all():
+                m_te.status = "completed"
+            await db.commit()
+            await broadcast_domain_change(user.id, "habits", "updated", item_id)
             await broadcast_domain_change(user.id, "timeline", "updated", item_id)
             return {"ok": True, "message": f"Habit '{h.title}' marked as completed"}
+
         r_item = await db.get(Routine, item_id)
         if r_item and r_item.user_id == user.id:
             scheduler.cancel_entity_jobs("routine", item_id)

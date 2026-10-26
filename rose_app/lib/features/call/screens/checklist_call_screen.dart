@@ -325,6 +325,7 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
       case 'birthday':
         return const Color(0xFFEC4899); // Pink
       case 'habit':
+      case 'routine':
         return const Color(0xFF10B981); // Emerald
       default:
         return AppColors.rosePurple;
@@ -342,6 +343,7 @@ class _ChecklistCallScreenState extends ConsumerState<ChecklistCallScreen>
       case 'birthday':
         return Icons.cake_rounded;
       case 'habit':
+      case 'routine':
         return Icons.repeat_rounded;
       default:
         return Icons.alarm_rounded;

@@ -76,6 +76,14 @@ CATEGORIES: dict[str, set[str]] = {
     "Bottled products": {
         "juice", "apple juice", "orange juice", "soft drink", "soda", "syrup",
     },
+    "Meat & Seafood": {
+        "fish", "chicken", "meat", "mutton", "beef", "pork", "prawns", "shrimp",
+        "crab", "salmon", "tuna", "pomfret", "sardines", "ayala", "mathi", "karimeen",
+    },
+    "Beverages": {
+        "tea", "tea powder", "tea bags", "coffee", "coffee powder", "instant coffee",
+        "green tea", "black tea",
+    },
     "Other": {
         "lpg", "lpg cylinder", "gas cylinder",
     },
@@ -321,11 +329,11 @@ def parse_inventory_utterance(text: str) -> list[dict[str, Any]] | None:
                 "entities": {"name": item_name},
             }]
 
-    # ── 3. MARK PURCHASED / COMPLETE: "I bought the rice", "We bought 2 litres of oil"
-    m_bought = re.search(r"\b(?:i\s+|we\s+)?(?:bought|purchased|got)\s+(?:the\s+)?(.+)", low)
+    # ── 3. MARK PURCHASED / COMPLETE: "I bought the rice", "We bought 2 litres of oil", "I have bought 5 packets of biscuit and 2 packet of bread"
+    m_bought = re.search(r"\b(?:i\s+|we\s+)?(?:have\s+)?(?:bought|purchased|got|restocked)\s+(?:the\s+)?(.+)", low)
     if m_bought and not re.search(r"\b(?:rupees|rs|for\s+\d+|inr|₹)\b", low):  # ensure it's not an expense reporting
         payload_raw = m_bought.group(1).strip()
-        # Check if multiple items e.g. "milk, eggs and bread"
+        # Check if multiple items e.g. "milk, eggs and bread" or "5 packets of biscuit and 2 packet of bread"
         if ("," in payload_raw or re.search(r"\s+(?:and|&)\s+", payload_raw)) and not re.search(r"\b(?:rupees|rs|for\s+\d+|inr|₹)\b", low):
             raw_bought = [p.strip() for p in re.split(r",\s*(?:and\s+)?|\s+and\s+|\s+&\s+", payload_raw) if p.strip()]
             if len(raw_bought) > 1:
@@ -346,7 +354,7 @@ def parse_inventory_utterance(text: str) -> list[dict[str, Any]] | None:
                                 "category": resolve_category(n),
                             },
                         })
-                if len(b_actions) > 1:
+                if b_actions:
                     return b_actions
 
         qty, unit, name = _extract_qty_unit_name(payload_raw)
@@ -360,6 +368,7 @@ def parse_inventory_utterance(text: str) -> list[dict[str, Any]] | None:
                 "unit": unit,
                 "status": "in_stock",
                 "purchase_status": "purchased",
+                "category": resolve_category(name),
             },
         }]
 

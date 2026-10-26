@@ -3182,15 +3182,44 @@ async def _process_inventory(action: str, entities: dict, user_id: str, db: Asyn
         stmt = select(InventoryItem).where(InventoryItem.user_id == user_id, InventoryItem.name.ilike(f"%{item}%")).order_by(InventoryItem.created_at.desc())
         inv = (await db.execute(stmt)).scalars().first()
         if not inv:
-            return {"status": "error", "message": f"Could not find shopping item '{item}' to mark purchased."}
+            c_name = clean_canonical_item_name(item)
+            if c_name and c_name != item:
+                stmt2 = select(InventoryItem).where(InventoryItem.user_id == user_id, InventoryItem.name.ilike(f"%{c_name}%")).order_by(InventoryItem.created_at.desc())
+                inv = (await db.execute(stmt2)).scalars().first()
 
-        purchased_qty = float(entities.get("quantity") or inv.quantity_to_buy or 1.0)
-        inv.quantity = (inv.quantity or 0.0) + purchased_qty
-        inv.quantity_to_buy = 0.0
-        inv.status = "in_stock"
-        inv.purchase_status = "purchased"
-        inv.last_restocked = datetime.utcnow()
-        inv.updated_at = datetime.utcnow()
+        purchased_qty = float(entities.get("quantity") or (inv.quantity_to_buy if inv and inv.quantity_to_buy else 1.0) or 1.0)
+
+        if not inv:
+            # If not already on shopping list, create directly in home inventory as in_stock
+            final_name = clean_canonical_item_name(item) or item
+            inv = InventoryItem(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                name=final_name,
+                original_name=raw_item,
+                category=entities.get("category") or resolve_category(final_name),
+                status="in_stock",
+                need_status="normal",
+                purchase_status="purchased",
+                quantity=purchased_qty,
+                quantity_to_buy=0.0,
+                unit=entities.get("unit") or unit,
+                source="ai_chat",
+                last_restocked=datetime.utcnow(),
+                created_at=datetime.utcnow(),
+                updated_at=datetime.utcnow(),
+            )
+            db.add(inv)
+        else:
+            inv.quantity = (inv.quantity or 0.0) + purchased_qty
+            inv.quantity_to_buy = 0.0
+            inv.status = "in_stock"
+            inv.purchase_status = "purchased"
+            if entities.get("unit"):
+                inv.unit = entities["unit"]
+            inv.last_restocked = datetime.utcnow()
+            inv.updated_at = datetime.utcnow()
+
         u_str = f" {inv.unit}" if inv.unit else ""
         return {
             "status": "success",

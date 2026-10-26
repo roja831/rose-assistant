@@ -1014,13 +1014,31 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
             return "today"
         return None
 
+    # ── Household Shopping & Home Inventory (Checked before Expense to prevent unit hijacking) ──
+    _inv_signals = (
+        r"\b(?:out\s+of|running\s+low|almost\s+finished|no\s+.+\s+left|completely\s+out|"
+        r"shopping\s+list|to\s+buy|need\s+to\s+buy|want\s+to\s+buy|buy\s+\d+|buy\s+[a-z]+|"
+        r"need\s+\d+|need\s+[a-z]+|purchase\s+\d+|purchase\s+[a-z]+|"
+        r"we\s+need|i\s+need|add\s+.+\s+to\s+(?:my\s+)?(?:shopping\s+)?list|we\s+have\s+\d+|"
+        r"we\s+used\s+\d+|only\s+\d+.+left|(?:i|we)\s+(?:have\s+)?(?:bought|purchased|got|restocked)|"
+        r"bought\s+\d+|bought\s+[a-z]+|remove\s+.+\s+from\s+(?:my\s+)?(?:shopping\s+)?list|"
+        r"change\s+(?:the\s+)?[a-z\s]+(?:\s+quantity)?\s+to\s+\d+)\b"
+    )
+    if re.search(_inv_signals, text, re.IGNORECASE) and not re.search(r"\b(?:rupees|rs|inr|₹|medicine|medication|tablet|bill|task|appointment|attendance|submit|daily|everyday|habit|routine|homework|assignment)\b", text, re.IGNORECASE):
+        from app.intelligence.inventory_parser import parse_inventory_utterance
+        inv_actions = parse_inventory_utterance(text)
+        if inv_actions:
+            return inv_actions if len(inv_actions) > 1 else inv_actions[0]
+
     # ── Expense: "i have spend 250 on groceries" / "spent 450 on fuel" ──────
     m = _RE_EXPENSE.search(text)
     if m and "?" not in text:
         amount = _clean_amt(m.group(1))
         category = (m.group(2) or "").strip().rstrip(".") or "General"
-        # Guard against utility bills
-        if amount > 0 and not re.search(r"\b(?:bill|recharge|emi|rent|electricity|water|wifi|broadband|gas)\b", text, re.IGNORECASE):
+        is_inv_unit = bool(re.search(r"\b(?:packet|packets|pkt|pkts|pack|packs|kg|kgs|kilogram|kilograms|gram|grams|gm|gms|liter|liters|litre|litres|bottle|bottles|box|boxes|can|cans|piece|pieces|pcs|loaf|loaves|bag|bags)\b", category, re.IGNORECASE))
+        has_curr = bool(re.search(r"(?:rs\.?|inr|₹|rupees)", text, re.IGNORECASE))
+        # Guard against utility bills and inventory units without currency
+        if amount > 0 and not (is_inv_unit and not has_curr) and not re.search(r"\b(?:bill|recharge|emi|rent|electricity|water|wifi|broadband|gas)\b", text, re.IGNORECASE):
             ent = {"amount": amount, "category": category, "description": category}
             rd = _rel_date(text)
             if rd:
@@ -1350,12 +1368,17 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
 
     # ── Grocery Restocked / Bought: "I bought the milk and bread"
     if re.search(r"\b(?:i\s+)?(?:have\s+)?(?:bought|purchased|restocked)\s+(?:the\s+)?([a-zA-Z\s,]+)\b", text, re.IGNORECASE) and not re.search(r"\b(rs|rupees|inr|₹|\d+\s*(?:rs|rupees))\b", text, re.IGNORECASE):
+        from app.intelligence.inventory_parser import parse_inventory_utterance, clean_canonical_item_name
+        inv_actions = parse_inventory_utterance(text)
+        if inv_actions:
+            return inv_actions if len(inv_actions) > 1 else inv_actions[0]
         m_items = re.search(r"\b(?:bought|purchased|restocked)\s+(?:the\s+)?([a-zA-Z\s,]+)", text, re.IGNORECASE)
         raw_items = m_items.group(1).strip() if m_items else "Items"
+        c_name = clean_canonical_item_name(raw_items)
         return {
             "module": "inventory",
             "action": "complete",
-            "entities": {"name": raw_items.title(), "status": "restocked"}
+            "entities": {"name": c_name or raw_items.title(), "status": "restocked"}
         }
     # ── Recurring Task / Habit / Attendance / Submission ─────────────────────
     # "remind me to mark attendance daily at 10 p.m.", "submit attendance daily at 10 p.m.",
