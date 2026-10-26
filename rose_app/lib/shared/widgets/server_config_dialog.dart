@@ -26,7 +26,7 @@ class _ServerConfigDialogState extends State<ServerConfigDialog> {
   String? _testStatus;
   bool _testSuccess = false;
 
-  static const String defaultLanUrl = 'http://172.16.43.247:8000';
+  static const String defaultLanUrl = 'http://192.168.220.44:8000';
   static const String defaultUsbUrl = 'http://127.0.0.1:8000';
   static const String defaultEmuUrl = 'http://10.0.2.2:8000';
 
