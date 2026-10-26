@@ -61,6 +61,7 @@ def _transcribe_worker(temp_path: str) -> str:
                 beam_size=1,
                 best_of=1,
                 condition_on_previous_text=False,  # prevents repetition loops
+                initial_prompt="English and Malayalam conversation with AI assistant Rose about tasks, habits, reminders, inventory, expenses, bills, and medications.",
             )
         text = result.get("text", "").strip()
         return text or ""

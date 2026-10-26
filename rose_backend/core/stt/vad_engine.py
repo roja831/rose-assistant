@@ -81,29 +81,37 @@ class VADEngine:
                      frame_duration_ms: int = 30) -> bytes:
         """
         Remove silence from the beginning and end of the audio stream.
+        Accurately preserves and rebuilds RIFF/WAVE headers if present.
         """
         if not self._available or not audio_stream:
             return audio_stream
 
+        # Separate WAV header from raw PCM if audio is packaged as a WAV file
+        header = b""
+        pcm_bytes = audio_stream
+        if audio_stream.startswith(b"RIFF") and len(audio_stream) >= 44:
+            header = audio_stream[:44]
+            pcm_bytes = audio_stream[44:]
+
         frame_size = int(sample_rate * (frame_duration_ms / 1000.0) * 2)
         
         # We need frames of exactly frame_size
-        num_full_frames = len(audio_stream) // frame_size
+        num_full_frames = len(pcm_bytes) // frame_size
         if num_full_frames == 0:
             return audio_stream
             
-        # Find start
+        # Find start of speech
         start_idx = 0
         for i in range(num_full_frames):
-            chunk = audio_stream[i * frame_size : (i+1) * frame_size]
+            chunk = pcm_bytes[i * frame_size : (i+1) * frame_size]
             if self.is_speech(chunk, sample_rate):
                 start_idx = max(0, i - 2)  # Keep ~60ms before speech starts for naturalness
                 break
                 
-        # Find end
+        # Find end of speech
         end_idx = num_full_frames
         for i in range(num_full_frames - 1, start_idx, -1):
-            chunk = audio_stream[i * frame_size : (i+1) * frame_size]
+            chunk = pcm_bytes[i * frame_size : (i+1) * frame_size]
             if self.is_speech(chunk, sample_rate):
                 end_idx = min(num_full_frames, i + 3)  # Keep ~90ms after speech ends
                 break
@@ -115,7 +123,20 @@ class VADEngine:
         if end_byte <= start_byte:
             return audio_stream
             
-        return audio_stream[start_byte:end_byte]
+        trimmed_pcm = pcm_bytes[start_byte:end_byte]
+        if header:
+            # Reconstruct valid WAV header with accurate chunk lengths
+            import struct
+            data_len = len(trimmed_pcm)
+            new_header = (
+                header[:4] +
+                struct.pack("<I", 36 + data_len) +
+                header[8:40] +
+                struct.pack("<I", data_len)
+            )
+            return new_header + trimmed_pcm
+
+        return trimmed_pcm
 
 # Global instance
 vad_engine = VADEngine()

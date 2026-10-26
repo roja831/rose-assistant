@@ -133,10 +133,10 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
   // NOTE: the effective confirmation window is _effectiveBargeConfirm below —
   // it is longer in speaker mode (350ms) so ROSE's own voice isn't mistaken
   // for a user interrupt. _bargeConfirm is kept as the earpiece-mode baseline.
-  static const Duration _partialInterval = Duration(milliseconds: 1300);
-  static const int _maxPartialsPerUtterance = 2;
-  static const double _speechStartThreshold = 0.020;
-  static const double _speechContinueThreshold = 0.010;
+  static const Duration _partialInterval = Duration(milliseconds: 800);
+  static const int _maxPartialsPerUtterance = 4;
+  static const double _speechStartThreshold = 0.009; // Naturally responsive at conversational distance
+  static const double _speechContinueThreshold = 0.004; // Keeps listening across natural pauses
 
   // ── Echo-aware barge-in state ──────────────────────────────────────────────
   // A true user interruption starts from an ACTUAL quiet moment; ROSE's own
@@ -150,13 +150,12 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
   String? _interruptedSentence;
   String _currentTtsSentence = '';
 
-  // Echo protection: speaker mode needs much longer tail guard and higher threshold
-  // because the AI's voice plays loudly and the mic picks up the echo.
-  // Earpiece mode: 500 ms (was 300, now longer to be safe)
+  // Echo protection: speaker mode needs distinct tail guard and threshold
+  // so the AI's own voice through the phone speaker is not captured as user speech.
   Duration get _effectiveTtsTailGuard => _isSpeaker
-      ? const Duration(seconds: 5)
-      : const Duration(milliseconds: 500);
-  double get _effectiveInterruptThreshold => _isSpeaker ? 0.085 : 0.028;
+      ? const Duration(milliseconds: 700)
+      : const Duration(milliseconds: 300);
+  double get _effectiveInterruptThreshold => _isSpeaker ? 0.095 : 0.035;
   Duration get _effectiveBargeConfirm => _isSpeaker
       ? const Duration(milliseconds: 400)
       : _bargeConfirm;
@@ -486,6 +485,7 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
     _utteranceBytes = pre.length + data.length;
     _lastPartialAt = now;
     _partialCount = 0;
+    _liveUserText = 'Listening...';
     log.vad('→ USER SPEAKING START (non-interrupt)');
     if (mounted) {
       setState(() => _phase = VoiceCallPhase.userSpeaking);
@@ -594,6 +594,7 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
     _utteranceBytes = pre.length + tentative.length + data.length;
     _lastPartialAt = now;
     _partialCount = 0;
+    _liveUserText = 'Listening...';
 
     if (mounted) {
       setState(() => _phase = VoiceCallPhase.userSpeaking);
@@ -767,7 +768,7 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
     if (_partialCount >= _maxPartialsPerUtterance) return;
     final now = DateTime.now();
     if (now.difference(_lastPartialAt) < _partialInterval) return;
-    if (_utteranceBytes < _sampleRate * 2 * 3 ~/ 4) return; // ~0.75 s
+    if (_utteranceBytes < _sampleRate * 2 * 4 ~/ 10) return; // ~0.4 s
     _lastPartialAt = now;
     _partialCount++;
 
@@ -833,8 +834,9 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
 
     if (mounted) {
       setState(() {
-        // Keep the user's live text visible while the server transcribes; the
-        // `stt` event will promote it to a finished segment and clear it.
+        if (_liveUserText == 'Listening...') {
+          _liveUserText = 'Processing...';
+        }
         _liveAiText = '';
         _phase = VoiceCallPhase.processing;
         _notifyService();
@@ -1160,10 +1162,24 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
     final t = text.trim();
     if (t.isEmpty) return true;
     final tail = _spokenTail.trim();
-    if (tail.length < 12) return false;
+    final curr = _currentTtsSentence.trim().toLowerCase();
 
     final tokens = _words(t);
-    if (tokens.length < 3) return false;
+    if (tokens.isEmpty) return false;
+
+    // Direct match against current TTS sentence
+    if (curr.isNotEmpty) {
+      int currOverlap = 0;
+      for (final w in tokens) {
+        if (curr.contains(w)) currOverlap++;
+      }
+      if (currOverlap >= 2 && (currOverlap / tokens.length) >= 0.4) {
+        log.vad('STT text is AI echo of current sentence: "$t"');
+        return true;
+      }
+    }
+
+    if (tail.length < 10) return false;
 
     var overlap = 0;
     for (final w in tokens) {
@@ -1173,11 +1189,11 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
 
     final aiJustStopped = _lastAiInterruptAt != null &&
         DateTime.now().difference(_lastAiInterruptAt!) <
-            const Duration(seconds: 2);
-    final short = dur < const Duration(milliseconds: 900);
+            const Duration(seconds: 4);
 
-    if (ratio > 0.8) return true;
-    if (ratio > 0.55 && short && aiJustStopped) return true;
+    if (ratio >= 0.5) return true;
+    if (ratio >= 0.35 && aiJustStopped) return true;
+    if (tokens.length <= 4 && overlap >= 2) return true;
     return false;
   }
 
@@ -2117,10 +2133,15 @@ class _VoiceCallScreenState extends ConsumerState<VoiceCallScreen>
                                           const SizedBox(height: 4),
                                           Text(
                                             s.text,
-                                            style: const TextStyle(
+                                            style: TextStyle(
                                               fontSize: 13,
                                               height: 1.4,
-                                              color: Colors.white,
+                                              fontStyle: (s.text == 'Listening...' || s.text == 'Processing...')
+                                                  ? FontStyle.italic
+                                                  : FontStyle.normal,
+                                              color: (s.text == 'Listening...' || s.text == 'Processing...')
+                                                  ? Colors.white70
+                                                  : Colors.white,
                                             ),
                                           ),
                                         ],

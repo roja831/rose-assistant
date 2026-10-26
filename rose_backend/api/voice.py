@@ -781,7 +781,7 @@ async def stream_voice_turn(
             return
 
         # ── Instant authoritative READ query (e.g. "what are my medications?") ──
-        from app.intelligence.orchestrator import detect_read_query, detect_write_command
+        from app.intelligence.orchestrator import detect_read_query, detect_write_command, understand
         from core.services.domain_services import process_actions
         _read_plan = detect_read_query(text)
         if _read_plan:
@@ -789,28 +789,50 @@ async def stream_voice_turn(
             read_successes = read_res.get("success", [])
             if read_successes:
                 voice_reply = _format_voice_read_reply(read_successes[0])
-                logger.info(f"\n========================================\n[AI RESPONSE (VOICE CALL)]: {voice_reply}\n========================================\n")
+                logger.info(f"\n========================================\n[AI RESPONSE (VOICE CALL READ)]: {voice_reply}\n========================================\n")
                 append_turn(req.conversation_id, "user", text)
                 append_turn(req.conversation_id, "assistant", voice_reply)
                 yield _sse({"type": "token", "text": voice_reply})
                 yield _sse({"type": "done", "text": voice_reply})
                 return
 
-        # ── Instant authoritative WRITE / DELETE command (e.g. "delete calcium tablet") ──
+        # ── Authoritative WRITE / DELETE / CREATE command (e.g. tasks, habits, medications, expenses, bills, inventory) ──
         _write_plan = detect_write_command(text)
-        if _write_plan and isinstance(_write_plan, dict) and _write_plan.get("action") in {"delete", "mark_done", "complete", "mark_paid"}:
-            write_res = await process_actions([_write_plan], user.id, db, raw_user_text=text)
+        if _write_plan:
+            plans = _write_plan if isinstance(_write_plan, list) else [_write_plan]
+            write_res = await process_actions(plans, user.id, db, raw_user_text=text)
             await db.commit()
             set_system_prompt(req.conversation_id, None)
             write_successes = write_res.get("success", [])
             if write_successes:
-                voice_reply = write_successes[0].get("message") or "I've updated that for you."
-                logger.info(f"\n========================================\n[AI RESPONSE (VOICE CALL)]: {voice_reply}\n========================================\n")
+                msgs = [s.get("message") for s in write_successes if s.get("message")]
+                voice_reply = " ".join(msgs) if msgs else "I've updated that for you."
+                logger.info(f"\n========================================\n[AI RESPONSE (VOICE CALL WRITE)]: {voice_reply}\n========================================\n")
                 append_turn(req.conversation_id, "user", text)
                 append_turn(req.conversation_id, "assistant", voice_reply)
                 yield _sse({"type": "token", "text": voice_reply})
                 yield _sse({"type": "done", "text": voice_reply})
                 return
+
+        # ── Full Semantic Intelligence Pipeline (for natural language multi-turn & conversational tasks/habits) ──
+        try:
+            semantic_actions = await understand(user.id, req.conversation_id, text, db)
+            if semantic_actions and any(a.get("status") == "READY" for a in semantic_actions):
+                act_res = await process_actions(semantic_actions, user.id, db, raw_user_text=text)
+                await db.commit()
+                set_system_prompt(req.conversation_id, None)
+                act_successes = act_res.get("success", [])
+                if act_successes:
+                    msgs = [s.get("message") for s in act_successes if s.get("message")]
+                    voice_reply = " ".join(msgs) if msgs else "All set! I've taken care of that for you."
+                    logger.info(f"\n========================================\n[AI RESPONSE (VOICE CALL SEMANTIC)]: {voice_reply}\n========================================\n")
+                    append_turn(req.conversation_id, "user", text)
+                    append_turn(req.conversation_id, "assistant", voice_reply)
+                    yield _sse({"type": "token", "text": voice_reply})
+                    yield _sse({"type": "done", "text": voice_reply})
+                    return
+        except Exception as e:
+            logger.warning(f"[VOICE CALL] Semantic understand error (falling back to chat LLM): {e}")
 
         await _seed_history_if_needed(db, req.conversation_id)
         system_instruction = await _voice_system_prompt(user, db, req.conversation_id, text)
@@ -891,18 +913,38 @@ async def voice_message(
             append_turn(req.conversation_id, "assistant", voice_reply)
             return {"response": voice_reply}
 
-    # ── Instant authoritative WRITE / DELETE command in voice message ──
+    # ── Authoritative WRITE / DELETE / CREATE command in voice message ──
     _write_plan = detect_write_command(req.text)
-    if _write_plan and isinstance(_write_plan, dict) and _write_plan.get("action") in {"delete", "mark_done", "complete", "mark_paid"}:
-        write_res = await process_actions([_write_plan], user.id, db, raw_user_text=req.text)
+    if _write_plan:
+        plans = _write_plan if isinstance(_write_plan, list) else [_write_plan]
+        write_res = await process_actions(plans, user.id, db, raw_user_text=req.text)
         await db.commit()
         set_system_prompt(req.conversation_id, None)
         write_successes = write_res.get("success", [])
         if write_successes:
-            voice_reply = write_successes[0].get("message") or "I've updated that for you."
+            msgs = [s.get("message") for s in write_successes if s.get("message")]
+            voice_reply = " ".join(msgs) if msgs else "I've updated that for you."
             append_turn(req.conversation_id, "user", req.text)
             append_turn(req.conversation_id, "assistant", voice_reply)
             return {"response": voice_reply}
+
+    # ── Full Semantic Intelligence Pipeline in voice message ──
+    try:
+        from app.intelligence.orchestrator import understand
+        semantic_actions = await understand(user.id, req.conversation_id, req.text, db)
+        if semantic_actions and any(a.get("status") == "READY" for a in semantic_actions):
+            act_res = await process_actions(semantic_actions, user.id, db, raw_user_text=req.text)
+            await db.commit()
+            set_system_prompt(req.conversation_id, None)
+            act_successes = act_res.get("success", [])
+            if act_successes:
+                msgs = [s.get("message") for s in act_successes if s.get("message")]
+                voice_reply = " ".join(msgs) if msgs else "All set! I've taken care of that for you."
+                append_turn(req.conversation_id, "user", req.text)
+                append_turn(req.conversation_id, "assistant", voice_reply)
+                return {"response": voice_reply}
+    except Exception as e:
+        logger.warning(f"[VOICE MESSAGE] Semantic understand error: {e}")
 
     await _seed_history_if_needed(db, req.conversation_id)
     system_instruction = await _voice_system_prompt(user, db, req.conversation_id, req.text)
