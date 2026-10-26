@@ -44,6 +44,61 @@ def _med_dict(m: Medication) -> dict:
     }
 
 
+import re
+
+def _normalize_single_dose_time(time_str: str) -> str:
+    if not time_str:
+        return "09:00"
+    parts = [p.strip() for p in re.split(r"[,;/]+", time_str) if p.strip()]
+    first = parts[0] if parts else time_str.strip()
+    m = re.match(r"^(\d{1,2}):(\d{2})$", first)
+    if m:
+        return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+    m12 = re.match(r"^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$", first, re.IGNORECASE)
+    if m12:
+        hr = int(m12.group(1))
+        mn = int(m12.group(2) or 0)
+        sfx = m12.group(3).lower()
+        if sfx == "pm" and hr != 12:
+            hr += 12
+        elif sfx == "am" and hr == 12:
+            hr = 0
+        return f"{hr:02d}:{mn:02d}"
+    return first[:5]
+
+
+def _matches_dose_time(log_time_str: str | None, dose_t: str) -> bool:
+    if not log_time_str:
+        return False
+    raw = log_time_str.strip()
+    if not raw:
+        return False
+    if raw == dose_t:
+        return True
+    parts = [p.strip() for p in re.split(r"[,;/]+", raw) if p.strip()]
+    for p in parts:
+        if p == dose_t:
+            return True
+        norm = _normalize_single_dose_time(p)
+        if norm == dose_t:
+            return True
+    return False
+
+
+def _find_best_dose_time_for_now(dose_times: list[str]) -> str:
+    if not dose_times:
+        return "09:00"
+    now_dt = datetime.now()
+    now_min = now_dt.hour * 60 + now_dt.minute
+    def _dist(t):
+        try:
+            h, m = map(int, t.split(":"))
+            return abs((h * 60 + m) - now_min)
+        except Exception:
+            return 9999
+    return min(dose_times, key=_dist)
+
+
 @router.get("/today")
 async def get_today_medications(
     target_date: str | None = None,
@@ -77,18 +132,54 @@ async def get_today_medications(
             )
         )
         logs = log_res.scalars().all()
-        logs_by_med = {l.medication_id: l for l in logs}
-        logs_by_med_and_time = {(l.medication_id, str(l.scheduled_time or "").strip()): l for l in logs}
 
         today_doses = []
         for m in meds:
             if is_medication_due_on(m, now_d):
                 times = get_all_dose_times(m)
+                med_logs = [l for l in logs if l.medication_id == m.id and l.status == "taken"]
+                used_log_ids = set()
+
                 for t in times:
-                    log = logs_by_med_and_time.get((m.id, t))
-                    if not log and len(times) == 1:
-                        log = logs_by_med.get(m.id)
-                    is_taken = log is not None and log.status == "taken"
+                    matched_log = None
+                    t_norm = _normalize_single_dose_time(t)
+
+                    # Pass 1: exact / normalized dose time match
+                    for l in med_logs:
+                        if l.id not in used_log_ids and _matches_dose_time(l.scheduled_time, t_norm):
+                            # If log has multiple times (e.g. legacy "05:28, 18:30"), verify time-of-day affinity
+                            if l.scheduled_time and "," in str(l.scheduled_time):
+                                l_hour = l.taken_at.hour if l.taken_at else 0
+                                t_hour = int(t_norm.split(":")[0])
+                                if (l_hour < 12 and t_hour < 12) or (l_hour >= 12 and t_hour >= 12) or abs(l_hour - t_hour) <= 4:
+                                    matched_log = l
+                                    used_log_ids.add(l.id)
+                                    break
+                            else:
+                                matched_log = l
+                                used_log_ids.add(l.id)
+                                break
+
+                    # Pass 2: single-time medication fallback
+                    if not matched_log and len(times) == 1:
+                        for l in med_logs:
+                            if l.id not in used_log_ids:
+                                matched_log = l
+                                used_log_ids.add(l.id)
+                                break
+
+                    # Pass 3: multi-time medication with an unassigned legacy combined log
+                    if not matched_log and med_logs:
+                        for l in med_logs:
+                            if l.id not in used_log_ids:
+                                l_hour = l.taken_at.hour if l.taken_at else 0
+                                t_hour = int(t_norm.split(":")[0])
+                                if (l_hour < 12 and t_hour < 12) or (l_hour >= 12 and t_hour >= 12) or abs(l_hour - t_hour) <= 4:
+                                    matched_log = l
+                                    used_log_ids.add(l.id)
+                                    break
+
+                    is_taken = matched_log is not None
                     today_doses.append({
                         "id": m.id,
                         "name": m.name,
@@ -99,13 +190,13 @@ async def get_today_medications(
                         "dosage_form": m.dosage_form,
                         "route": m.route,
                         "site": m.site,
-                        "time": t,
+                        "time": t_norm,
                         "frequency": m.frequency,
                         "food_instruction": m.food_instruction,
                         "food_timing": m.food_timing,
                         "status": "taken" if is_taken else "pending",
-                        "log_id": log.id if log else None,
-                        "taken_at": log.taken_at.isoformat() if log and log.taken_at else None,
+                        "log_id": matched_log.id if matched_log else None,
+                        "taken_at": matched_log.taken_at.isoformat() if matched_log and matched_log.taken_at else None,
                     })
         return sorted(today_doses, key=lambda x: x["time"])
     except Exception as e:
@@ -344,7 +435,7 @@ async def log_medication_taken(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Log that the user has taken this medication dose right now (idempotent for today)."""
+    """Log that the user has taken this medication dose right now (idempotent per dose time for today)."""
     result = await db.execute(
         select(Medication).where(Medication.id == med_id, Medication.user_id == user.id)
     )
@@ -353,11 +444,17 @@ async def log_medication_taken(
         raise HTTPException(status_code=404, detail="Medication not found")
 
     from models.database import MedicationLog
+    from app.intelligence.medication_schedule import get_all_dose_times
     req = payload or {}
     status = req.get("status", "taken")
-    raw_sched_time = req.get("scheduled_time", med.time)
-    scheduled_time = str(raw_sched_time) if raw_sched_time is not None else None
+    raw_sched_time = req.get("scheduled_time")
     source = req.get("source", "manual_ui")
+
+    all_times = get_all_dose_times(med)
+    if raw_sched_time and str(raw_sched_time).strip():
+        target_dose_time = _normalize_single_dose_time(str(raw_sched_time).strip())
+    else:
+        target_dose_time = _find_best_dose_time_for_now(all_times)
 
     today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     existing_res = await db.execute(
@@ -368,7 +465,23 @@ async def log_medication_taken(
             MedicationLog.taken_at >= today_start,
         )
     )
-    existing_log = existing_res.scalar_one_or_none()
+    today_logs = existing_res.scalars().all()
+
+    # Check if THIS specific dose time was already logged today
+    existing_log = None
+    for l in today_logs:
+        if _matches_dose_time(l.scheduled_time, target_dose_time):
+            # If log has multiple times (e.g. legacy "05:28, 18:30"), verify time-of-day affinity
+            if l.scheduled_time and "," in str(l.scheduled_time):
+                l_hour = l.taken_at.hour if l.taken_at else 0
+                t_hour = int(target_dose_time.split(":")[0])
+                if (l_hour < 12 and t_hour < 12) or (l_hour >= 12 and t_hour >= 12) or abs(l_hour - t_hour) <= 4:
+                    existing_log = l
+                    break
+            else:
+                existing_log = l
+                break
+
     if existing_log and status == "taken":
         # Idempotent return - avoid double decrement and duplicate history
         return {
@@ -394,7 +507,7 @@ async def log_medication_taken(
         user_id=user.id,
         medication_id=med_id,
         status=status,
-        scheduled_time=scheduled_time,
+        scheduled_time=target_dose_time,
         source=source,
         taken_at=datetime.utcnow(),
         notes=f"{status.capitalize()} {med.name} ({med.dosage}) at {datetime.now().strftime('%H:%M on %d %b %Y')}",
@@ -409,6 +522,7 @@ async def log_medication_taken(
         "medication": med.name,
         "status": status,
         "log_id": log_entry.id,
+        "scheduled_time": target_dose_time,
         "remaining_stock": med.stock_quantity,
         "logged_at": log_entry.taken_at.isoformat(),
     }
@@ -417,10 +531,11 @@ async def log_medication_taken(
 @router.post("/{med_id}/undo")
 async def undo_medication_dose(
     med_id: str,
+    payload: dict = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Undo the most recent taken dose for today and restore inventory."""
+    """Undo a taken dose for today and restore inventory."""
     result = await db.execute(
         select(Medication).where(Medication.id == med_id, Medication.user_id == user.id)
     )
@@ -429,6 +544,11 @@ async def undo_medication_dose(
         raise HTTPException(status_code=404, detail="Medication not found")
 
     from models.database import MedicationLog
+    req = payload or {}
+    log_id = req.get("log_id")
+    raw_sched_time = req.get("scheduled_time")
+    target_sched_time = _normalize_single_dose_time(str(raw_sched_time)) if raw_sched_time else None
+
     today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     existing_res = await db.execute(
         select(MedicationLog)
@@ -440,9 +560,17 @@ async def undo_medication_dose(
         )
         .order_by(MedicationLog.taken_at.desc())
     )
-    latest_log = existing_res.scalar_one_or_none()
-    if not latest_log:
+    today_logs = existing_res.scalars().all()
+    if not today_logs:
         raise HTTPException(status_code=400, detail="No taken dose found for today to undo")
+
+    target_log = None
+    if log_id:
+        target_log = next((l for l in today_logs if l.id == log_id), None)
+    if not target_log and target_sched_time:
+        target_log = next((l for l in today_logs if _matches_dose_time(l.scheduled_time, target_sched_time)), None)
+    if not target_log:
+        target_log = today_logs[0]
 
     # Restore stock if tracked
     if med.stock_quantity is not None:
@@ -454,7 +582,7 @@ async def undo_medication_dose(
                 qty_restore = 1.0
         med.stock_quantity += qty_restore
 
-    await db.delete(latest_log)
+    await db.delete(target_log)
     await db.commit()
 
     await broadcast_domain_change(user.id, "medication", "dose_undone", med.id, med.name)

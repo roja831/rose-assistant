@@ -849,12 +849,23 @@ async def mark_timeline_item_complete(
                     qty_deduct = 1.0
             item.stock_quantity = max(0.0, item.stock_quantity - qty_deduct)
 
+        from app.intelligence.medication_schedule import get_all_dose_times
+        all_times = get_all_dose_times(item)
+        now_min = now.hour * 60 + now.minute
+        def _dist_t(t):
+            try:
+                h, mn = map(int, t.split(":"))
+                return abs((h * 60 + mn) - now_min)
+            except Exception:
+                return 9999
+        chosen_sched_time = sched_t_override or (min(all_times, key=_dist_t) if all_times else item.time)
+
         log_entry = MedicationLog(
             id=str(uuid.uuid4()),
             user_id=user.id,
             medication_id=item.id,
             status="taken",
-            scheduled_time=sched_t_override or item.time,
+            scheduled_time=chosen_sched_time,
             source="timeline",
             taken_at=now,
             notes=f"Took {item.name} ({item.dosage}) at {now.strftime('%H:%M on %d %b %Y')}",

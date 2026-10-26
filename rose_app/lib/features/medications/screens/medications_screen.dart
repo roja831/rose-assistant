@@ -238,7 +238,10 @@ class _MedicationsScreenState extends ConsumerState<MedicationsScreen> {
     HapticFeedback.mediumImpact();
     try {
       if (dose.isTaken) {
-        await ApiService.instance.post('${ApiConstants.medications}/${dose.id}/undo');
+        await ApiService.instance.post(
+          '${ApiConstants.medications}/${dose.id}/undo',
+          data: {'scheduled_time': dose.time, 'log_id': dose.logId},
+        );
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(content: Text('Restored ${dose.name} dose to pending')),

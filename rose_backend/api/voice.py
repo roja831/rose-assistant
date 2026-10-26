@@ -1832,12 +1832,24 @@ async def complete_checklist_item(
                         qty_deduct = 1.0
                 m.stock_quantity = max(0.0, m.stock_quantity - qty_deduct)
 
+            from app.intelligence.medication_schedule import get_all_dose_times
+            all_times = get_all_dose_times(m)
+            now_dt = datetime.now()
+            now_min = now_dt.hour * 60 + now_dt.minute
+            def _dist(t):
+                try:
+                    h, mn = map(int, t.split(":"))
+                    return abs((h * 60 + mn) - now_min)
+                except Exception:
+                    return 9999
+            chosen_dose_time = min(all_times, key=_dist) if all_times else m.time
+
             log = MedicationLog(
                 id=str(uuid.uuid4()),
                 medication_id=m.id,
                 user_id=user.id,
                 taken_at=datetime.utcnow(),
-                scheduled_time=m.time,
+                scheduled_time=chosen_dose_time,
                 status="taken",
                 source="call_checklist",
                 notes=f"Taken {m.name} ({m.dosage}) via Call Checklist at {datetime.now().strftime('%H:%M on %d %b %Y')}",
@@ -1969,12 +1981,24 @@ async def complete_checklist_item(
             if m_match:
                 if getattr(m_match, "stock_quantity", None) is not None and m_match.stock_quantity > 0:
                     m_match.stock_quantity = max(0.0, m_match.stock_quantity - 1.0)
+                from app.intelligence.medication_schedule import get_all_dose_times
+                all_times = get_all_dose_times(m_match)
+                now_dt = datetime.now()
+                now_min = now_dt.hour * 60 + now_dt.minute
+                def _dist2(t):
+                    try:
+                        h, mn = map(int, t.split(":"))
+                        return abs((h * 60 + mn) - now_min)
+                    except Exception:
+                        return 9999
+                chosen_dose_time2 = min(all_times, key=_dist2) if all_times else m_match.time
+
                 log = MedicationLog(
                     id=str(uuid.uuid4()),
                     medication_id=m_match.id,
                     user_id=user.id,
                     taken_at=datetime.utcnow(),
-                    scheduled_time=m_match.time,
+                    scheduled_time=chosen_dose_time2,
                     status="taken",
                     source="call_checklist",
                     notes=f"Taken {m_match.name} via Call Checklist at {datetime.now().strftime('%H:%M on %d %b %Y')}",
