@@ -2188,25 +2188,29 @@ async def _process_reminder(action: str, entities: dict, user_id: str, db: Async
     return {"status": "success", "message": f"Processed reminder {action}"}
 
 
+def _slot_for_time(dose_time: str) -> str:
+    try:
+        hour = int(str(dose_time).split(":")[0])
+    except (ValueError, IndexError):
+        return "morning"
+    if hour < 12:
+        return "morning"
+    elif hour < 17:
+        return "afternoon"
+    elif hour < 21:
+        return "evening"
+    return "night"
+
+
 def _dose_label(name: str, dose_time: str) -> str:
     """Human slot label for a multi-dose medicine ("Paracetamol (morning)").
 
     Each dose is its own row so it gets its own reminder call and its own
     entry on the day's timeline.
     """
-    try:
-        hour = int(str(dose_time).split(":")[0])
-    except (ValueError, IndexError):
-        return name
-    if hour < 12:
-        slot = "morning"
-    elif hour < 17:
-        slot = "afternoon"
-    elif hour < 21:
-        slot = "evening"
-    else:
-        slot = "night"
-    return f"{name} ({slot})" if name else name
+    slot = _slot_for_time(dose_time)
+    clean_base = re.sub(r"\s*\((?:morning|afternoon|evening|night)\)$", "", str(name or "").strip(), flags=re.IGNORECASE).strip()
+    return f"{clean_base} ({slot})" if clean_base else name
 
 
 
@@ -2225,6 +2229,7 @@ async def _process_medication(action: str, entities: dict, user_id: str, db: Asy
     def _core_med_key(val: str) -> str:
         s = re.sub(r"^(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|half|oru|randu)\s+", "", str(val or "").strip(), flags=re.IGNORECASE)
         s = re.sub(r"\b(tablets?|pills?|capsules?|drops?|syrups?|injections?|gulika)\b", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"\s*\((?:morning|afternoon|evening|night)\)$", "", s, flags=re.IGNORECASE)
         return s.strip(" ,.-").lower()
 
     if action == "create":
@@ -2270,95 +2275,7 @@ async def _process_medication(action: str, entities: dict, user_id: str, db: Asy
             else:
                 dose_times = [med_time]
 
-        # ── Smart Medication Deduplication & In-Place Update ─────────────────
-        core_name = _core_med_key(clean_name)
-        existing = None
-        if core_name:
-            stmt_all = select(Medication).where(Medication.user_id == user_id).order_by(Medication.created_at.desc())
-            for m in (await db.execute(stmt_all)).scalars().all():
-                m_core = _core_med_key(m.name)
-                if m_core and (m_core == core_name or m_core in core_name or core_name in m_core):
-                    existing = m
-                    break
-
-        if existing:
-            changed_fields: list[str] = []
-            explicit_fields = set(entities.get("explicit") or entities.get("_explicit") or [])
-
-            new_dosage = entities.get("dosage")
-            if (not explicit_fields or "dosage" in explicit_fields) and new_dosage and str(new_dosage).strip() != str(existing.dosage or "").strip():
-                existing.dosage = str(new_dosage)
-                changed_fields.append(f"dosage -> {new_dosage}")
-            if (not explicit_fields or "time" in explicit_fields) and med_time and med_time != existing.time:
-                existing.time = med_time
-                changed_fields.append(f"time -> {med_time}")
-            if (not explicit_fields or "frequency" in explicit_fields) and entities.get("frequency") and entities.get("frequency") != existing.frequency:
-                existing.frequency = entities["frequency"]
-                changed_fields.append(f"frequency -> {entities['frequency']}")
-            if (not explicit_fields or "days" in explicit_fields) and entities.get("days") and entities.get("days") != existing.days:
-                existing.days = entities["days"]
-                changed_fields.append(f"days -> {entities['days']}")
-            if (not explicit_fields or "strength" in explicit_fields) and entities.get("strength") and entities.get("strength") != existing.strength:
-                existing.strength = entities["strength"]
-            if (not explicit_fields or "dosage_form" in explicit_fields) and entities.get("dosage_form") and entities.get("dosage_form") != existing.dosage_form:
-                existing.dosage_form = entities["dosage_form"]
-            if (not explicit_fields or "dosage" in explicit_fields) and entities.get("dose_quantity") and entities.get("dose_quantity") != existing.dose_quantity:
-                existing.dose_quantity = str(entities["dose_quantity"])
-            if (not explicit_fields or "dosage" in explicit_fields) and entities.get("dose_unit") and entities.get("dose_unit") != existing.dose_unit:
-                existing.dose_unit = entities["dose_unit"]
-            if (not explicit_fields or "route" in explicit_fields) and entities.get("route") and entities.get("route") != existing.route:
-                existing.route = entities["route"]
-            if entities.get("site") and entities.get("site") != existing.site:
-                existing.site = entities["site"]
-            if (not explicit_fields or "food_instruction" in explicit_fields) and entities.get("food_instruction") and entities.get("food_instruction") != existing.food_instruction:
-                existing.food_instruction = entities["food_instruction"]
-            if (not explicit_fields or "food_instruction" in explicit_fields) and entities.get("food_timing") and entities.get("food_timing") != existing.food_timing:
-                existing.food_timing = entities["food_timing"]
-            if (not explicit_fields or "frequency" in explicit_fields) and entities.get("recurrence_rule") and entities.get("recurrence_rule") != existing.recurrence_rule:
-                existing.recurrence_rule = entities["recurrence_rule"]
-            if entities.get("stock_quantity") is not None:
-                existing.stock_quantity = float(entities["stock_quantity"])
-
-            # Reschedule reminder for all dose occurrences
-            try:
-                from app.intelligence.medication_schedule import get_next_dose_occurrences
-                from core.scheduler.task_scheduler import scheduler
-                scheduler.cancel_entity_jobs("medication", existing.id)
-                occurrences = get_next_dose_occurrences(existing)
-                for t_str, next_dt in occurrences:
-                    job_suffix = t_str.replace(":", "")
-                    scheduler.schedule_unified_reminders(
-                        module="medication",
-                        item_id=f"{existing.id}_{job_suffix}",
-                        title=f"{existing.name} ({t_str})",
-                        trigger_time=next_dt,
-                        user_id=user_id,
-                        reminders_enabled=existing.notifications_enabled,
-                        call_reminders=existing.call_reminders,
-                        reminder_minutes=existing.reminder_minutes,
-                        reminder_channel=existing.reminder_channel,
-                    )
-            except Exception as e:
-                logger.warning(f"Failed to reschedule medication reminders: {e}")
-
-            msg = f"Updated medication \"{existing.name}\": {', '.join(changed_fields)}." if changed_fields else f"Medication \"{existing.name}\" is already scheduled at {existing.time} ({existing.dosage})."
-            logger.info(f"[DOMAIN] Deduplication matched '{existing.name}' -> updated in place: {changed_fields}")
-            return {
-                "status": "success",
-                "message": msg,
-                "data": {
-                    "id": existing.id,
-                    "name": existing.name,
-                    "time": existing.time,
-                    "dosage": existing.dosage,
-                    "strength": existing.strength,
-                    "frequency": existing.frequency,
-                    "days": existing.days,
-                    "food_instruction": existing.food_instruction,
-                    "stock_quantity": existing.stock_quantity,
-                }
-            }
-
+        # User preferences for notifications
         u_obj = await db.get(User, user_id)
         user_def_chan = getattr(u_obj, "default_reminder_channel", "both") or "both"
         explicit_chan = entities.get("channel") or entities.get("reminder_channel")
@@ -2367,140 +2284,184 @@ async def _process_medication(action: str, entities: dict, user_id: str, db: Asy
         final_chan = explicit_chan or user_def_chan
         call_rem = final_chan in ("call", "both")
 
-        first_med_name = _dose_label(clean_name, dose_times[0]) if len(dose_times) > 1 else clean_name
-        med = Medication(
-            id=str(uuid.uuid4()),
-            user_id=user_id,
-            name=first_med_name,
-            dosage=entities.get("dosage", ""),
-            strength=entities.get("strength"),
-            dosage_form=entities.get("dosage_form"),
-            dose_quantity=str(entities.get("dose_quantity") or "1"),
-            dose_unit=entities.get("dose_unit"),
-            route=entities.get("route"),
-            site=entities.get("site"),
-            time=med_time,
-            frequency=entities.get("frequency", "daily"),
-            days=entities.get("days"),
-            food_instruction=entities.get("food_instruction"),
-            food_timing=entities.get("food_timing"),
-            recurrence_rule=entities.get("recurrence_rule", "daily"),
-            specific_dates=entities.get("specific_dates"),
-            stock_quantity=float(entities["stock_quantity"]) if entities.get("stock_quantity") is not None else None,
-            stock_unit=entities.get("stock_unit"),
-            instructions=entities.get("instructions"),
-            notifications_enabled=True,
-            call_reminders=call_rem,
-            reminder_channel=final_chan,
-            reminder_minutes=int(entities.get("reminder_minutes", 5)),
-            is_active=True,
-        )
-        db.add(med)
+        # Fetch existing medications for this user
+        core_name = _core_med_key(clean_name)
+        stmt_all = select(Medication).where(Medication.user_id == user_id).order_by(Medication.created_at.desc())
+        existing_meds = list((await db.execute(stmt_all)).scalars().all())
 
-        try:
-            from app.intelligence.medication_schedule import get_next_dose_occurrences
-            from core.scheduler.task_scheduler import scheduler
-            occurrences = get_next_dose_occurrences(med)
-            for t_str, next_dt in occurrences:
-                job_suffix = t_str.replace(":", "")
-                scheduler.schedule_unified_reminders(
-                    module="medication",
-                    item_id=f"{med.id}_{job_suffix}",
-                    title=f"{med.name} ({t_str})",
-                    trigger_time=next_dt,
+        processed_meds = []
+        changed_summary = []
+        is_multi = len(dose_times) > 1
+
+        for d_time in dose_times:
+            d_slot = _slot_for_time(d_time)
+            d_target_name = _dose_label(clean_name, d_time) if is_multi else clean_name
+
+            # Find matching existing dose specifically for this slot
+            existing_match = None
+            for m in existing_meds:
+                m_core = _core_med_key(m.name)
+                if not m_core or (m_core != core_name and m_core not in core_name and core_name not in m_core):
+                    continue
+                # If exact dose name matches
+                if m.name.lower() == d_target_name.lower():
+                    existing_match = m
+                    break
+                # If slot is in name (e.g. "(morning)" or "(evening)")
+                if f"({d_slot})" in m.name.lower():
+                    existing_match = m
+                    break
+                # If slot matches by current scheduled time
+                if _slot_for_time(m.time) == d_slot:
+                    existing_match = m
+                    break
+                # If single dose and m has no slot in name
+                if not is_multi and not any(f"({s})" in m.name.lower() for s in ("morning", "afternoon", "evening", "night")):
+                    existing_match = m
+                    break
+
+            if existing_match:
+                # Update existing dose in place with correct time and details
+                changed_fields: list[str] = []
+                explicit_fields = set(entities.get("explicit") or entities.get("_explicit") or [])
+
+                if is_multi and existing_match.name != d_target_name:
+                    existing_match.name = d_target_name
+                new_dosage = entities.get("dosage")
+                if (not explicit_fields or "dosage" in explicit_fields) and new_dosage and str(new_dosage).strip() != str(existing_match.dosage or "").strip():
+                    existing_match.dosage = str(new_dosage)
+                    changed_fields.append(f"dosage -> {new_dosage}")
+                if d_time != existing_match.time:
+                    existing_match.time = d_time
+                    changed_fields.append(f"time -> {d_time}")
+                if (not explicit_fields or "frequency" in explicit_fields) and entities.get("frequency") and entities.get("frequency") != existing_match.frequency:
+                    existing_match.frequency = entities["frequency"]
+                if (not explicit_fields or "days" in explicit_fields) and entities.get("days") and entities.get("days") != existing_match.days:
+                    existing_match.days = entities["days"]
+                if (not explicit_fields or "strength" in explicit_fields) and entities.get("strength") and entities.get("strength") != existing_match.strength:
+                    existing_match.strength = entities["strength"]
+                if (not explicit_fields or "dosage_form" in explicit_fields) and entities.get("dosage_form") and entities.get("dosage_form") != existing_match.dosage_form:
+                    existing_match.dosage_form = entities["dosage_form"]
+                if (not explicit_fields or "dosage" in explicit_fields) and entities.get("dose_quantity") and entities.get("dose_quantity") != existing_match.dose_quantity:
+                    existing_match.dose_quantity = str(entities["dose_quantity"])
+                if (not explicit_fields or "dosage" in explicit_fields) and entities.get("dose_unit") and entities.get("dose_unit") != existing_match.dose_unit:
+                    existing_match.dose_unit = entities["dose_unit"]
+                if (not explicit_fields or "route" in explicit_fields) and entities.get("route") and entities.get("route") != existing_match.route:
+                    existing_match.route = entities["route"]
+                if entities.get("site") and entities.get("site") != existing_match.site:
+                    existing_match.site = entities["site"]
+                if (not explicit_fields or "food_instruction" in explicit_fields) and entities.get("food_instruction") and entities.get("food_instruction") != existing_match.food_instruction:
+                    existing_match.food_instruction = entities["food_instruction"]
+                if (not explicit_fields or "food_instruction" in explicit_fields) and entities.get("food_timing") and entities.get("food_timing") != existing_match.food_timing:
+                    existing_match.food_timing = entities["food_timing"]
+                if (not explicit_fields or "frequency" in explicit_fields) and entities.get("recurrence_rule") and entities.get("recurrence_rule") != existing_match.recurrence_rule:
+                    existing_match.recurrence_rule = entities["recurrence_rule"]
+                if entities.get("stock_quantity") is not None:
+                    existing_match.stock_quantity = float(entities["stock_quantity"])
+                existing_match.is_active = True
+
+                # Reschedule reminder
+                try:
+                    from app.intelligence.medication_schedule import get_next_dose_occurrences
+                    from core.scheduler.task_scheduler import scheduler
+                    scheduler.cancel_entity_jobs("medication", existing_match.id)
+                    occurrences = get_next_dose_occurrences(existing_match)
+                    for t_str, next_dt in occurrences:
+                        job_suffix = t_str.replace(":", "")
+                        scheduler.schedule_unified_reminders(
+                            module="medication",
+                            item_id=f"{existing_match.id}_{job_suffix}",
+                            title=f"{existing_match.name} ({t_str})",
+                            trigger_time=next_dt,
+                            user_id=user_id,
+                            reminders_enabled=existing_match.notifications_enabled,
+                            call_reminders=existing_match.call_reminders,
+                            reminder_minutes=existing_match.reminder_minutes,
+                            reminder_channel=existing_match.reminder_channel,
+                        )
+                except Exception as e:
+                    logger.warning(f"Failed to reschedule medication reminders: {e}")
+
+                processed_meds.append(existing_match)
+                if changed_fields:
+                    changed_summary.append(f"{existing_match.name}: {', '.join(changed_fields)}")
+                existing_meds = [x for x in existing_meds if x.id != existing_match.id]
+            else:
+                # Create brand new medication record for this dose
+                new_med = Medication(
+                    id=str(uuid.uuid4()),
                     user_id=user_id,
-                    reminders_enabled=med.notifications_enabled,
-                    call_reminders=med.call_reminders,
-                    reminder_minutes=med.reminder_minutes,
+                    name=d_target_name,
+                    dosage=entities.get("dosage", ""),
+                    strength=entities.get("strength"),
+                    dosage_form=entities.get("dosage_form"),
+                    dose_quantity=str(entities.get("dose_quantity") or "1"),
+                    dose_unit=entities.get("dose_unit"),
+                    route=entities.get("route"),
+                    site=entities.get("site"),
+                    time=d_time,
+                    frequency=entities.get("frequency", "daily"),
+                    days=entities.get("days"),
+                    food_instruction=entities.get("food_instruction"),
+                    food_timing=entities.get("food_timing"),
+                    recurrence_rule=entities.get("recurrence_rule", "daily"),
+                    specific_dates=entities.get("specific_dates"),
+                    stock_quantity=float(entities["stock_quantity"]) if entities.get("stock_quantity") is not None else None,
+                    stock_unit=entities.get("stock_unit"),
+                    instructions=entities.get("instructions"),
+                    notifications_enabled=True,
+                    call_reminders=call_rem,
                     reminder_channel=final_chan,
+                    reminder_minutes=int(entities.get("reminder_minutes", 5)),
+                    is_active=True,
                 )
-                await _add_user_reminder_row(
-                    db, user_id, f"Take {med.name} ({t_str})", "daily_checkins", next_dt
-                )
-        except Exception as e:
-            logger.warning(f"Failed to schedule medication reminders: {e}")
+                db.add(new_med)
+                try:
+                    from app.intelligence.medication_schedule import get_next_dose_occurrences
+                    from core.scheduler.task_scheduler import scheduler
+                    occurrences = get_next_dose_occurrences(new_med)
+                    for t_str, next_dt in occurrences:
+                        job_suffix = t_str.replace(":", "")
+                        scheduler.schedule_unified_reminders(
+                            module="medication",
+                            item_id=f"{new_med.id}_{job_suffix}",
+                            title=f"{new_med.name} ({t_str})",
+                            trigger_time=next_dt,
+                            user_id=user_id,
+                            reminders_enabled=new_med.notifications_enabled,
+                            call_reminders=new_med.call_reminders,
+                            reminder_minutes=new_med.reminder_minutes,
+                            reminder_channel=final_chan,
+                        )
+                        await _add_user_reminder_row(
+                            db, user_id, f"Take {new_med.name} ({t_str})", "daily_checkins", next_dt
+                        )
+                except Exception as e:
+                    logger.warning(f"Failed to schedule medication reminders: {e}")
 
-        # ── Remaining doses of a multi-dose schedule ─────────────────────────
-        for extra_time in dose_times[1:]:
-            if extra_time == med.time:
-                continue
+                processed_meds.append(new_med)
 
-            extra_name = _dose_label(clean_name, extra_time)
-            extra_existing = (await db.execute(
-                select(Medication).where(
-                    Medication.user_id == user_id,
-                    Medication.name == extra_name,
-                    Medication.time == extra_time,
-                )
-            )).scalars().first()
-            if extra_existing:
-                continue
+        primary_med = processed_meds[0] if processed_meds else None
+        if changed_summary:
+            msg = f"Updated medication: {'; '.join(changed_summary)}."
+        elif len(processed_meds) > 1:
+            msg = f"Scheduled {clean_name} for {' and '.join([f'{m.time}' for m in processed_meds])} ({primary_med.dosage if primary_med else ''})."
+        else:
+            msg = f"Added medication {primary_med.name} ({primary_med.dosage}) at {primary_med.time}."
 
-            extra_med = Medication(
-                id=str(uuid.uuid4()),
-                user_id=user_id,
-                name=extra_name,
-                dosage=med.dosage,
-                strength=med.strength,
-                dosage_form=med.dosage_form,
-                dose_quantity=med.dose_quantity,
-                dose_unit=med.dose_unit,
-                route=med.route,
-                site=med.site,
-                time=extra_time,
-                frequency=med.frequency,
-                days=med.days,
-                food_instruction=med.food_instruction,
-                food_timing=med.food_timing,
-                recurrence_rule=med.recurrence_rule,
-                specific_dates=med.specific_dates,
-                stock_quantity=med.stock_quantity,
-                stock_unit=med.stock_unit,
-                instructions=med.instructions,
-                notifications_enabled=True,
-                call_reminders=call_rem,
-                reminder_channel=final_chan,
-                reminder_minutes=int(entities.get("reminder_minutes", 5)),
-                is_active=True,
-            )
-            db.add(extra_med)
-            try:
-                from app.intelligence.medication_schedule import get_next_dose_occurrences
-                from core.scheduler.task_scheduler import scheduler
-                occurrences = get_next_dose_occurrences(extra_med)
-                for t_str, next_dt in occurrences:
-                    job_suffix = t_str.replace(":", "")
-                    scheduler.schedule_unified_reminders(
-                        module="medication",
-                        item_id=f"{extra_med.id}_{job_suffix}",
-                        title=f"{extra_med.name} ({t_str})",
-                        trigger_time=next_dt,
-                        user_id=user_id,
-                        reminders_enabled=extra_med.notifications_enabled,
-                        call_reminders=extra_med.call_reminders,
-                        reminder_minutes=extra_med.reminder_minutes,
-                        reminder_channel=final_chan,
-                    )
-                    await _add_user_reminder_row(
-                        db, user_id, f"Take {extra_med.name} ({t_str})", "daily_checkins", next_dt
-                    )
-            except Exception as e:
-                logger.warning(f"Failed to schedule extra medication reminder: {e}")
-
+        logger.info(f"[DOMAIN] Medication process result: {msg}")
         return {
             "status": "success",
-            "message": f"Added medication {med.name} ({med.dosage})",
+            "message": msg,
             "data": {
-                "id": med.id,
-                "name": med.name,
-                "time": med.time,
-                "dosage": med.dosage,
-                "strength": med.strength,
-                "frequency": med.frequency,
-                "days": med.days,
-                "food_instruction": med.food_instruction,
-                "stock_quantity": med.stock_quantity,
-                "recurrence_rule": med.recurrence_rule,
+                "id": primary_med.id if primary_med else "",
+                "name": primary_med.name if primary_med else clean_name,
+                "time": primary_med.time if primary_med else med_time,
+                "dosage": primary_med.dosage if primary_med else "",
+                "strength": primary_med.strength if primary_med else None,
+                "frequency": primary_med.frequency if primary_med else "daily",
+                "food_instruction": primary_med.food_instruction if primary_med else None,
+                "doses": [{"name": m.name, "time": m.time} for m in processed_meds],
             }
         }
 
