@@ -31,6 +31,7 @@ import '../models/chat_models.dart';
 import '../../auth/providers/auth_provider.dart';
 import '../../../shared/providers/wake_word_provider.dart';
 import '../../expenses/screens/expenses_screen.dart' show expensesProvider, expenseSummaryProvider, expenseAnalyticsProvider;
+import '../../bills/screens/bills_screen.dart' show billsProvider;
 import '../../medications/screens/medications_screen.dart' show medicationsProvider, adherenceProvider;
 import '../../inventory/screens/inventory_screen.dart' show inventoryProvider;
 import '../../timeline/screens/timeline_screen.dart' show unifiedTimelineProvider;
@@ -648,9 +649,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ref.invalidate(unifiedTimelineProvider);
         break;
       case 'expense':
+      case 'bill':
+      case 'bills':
+        ref.invalidate(billsProvider);
         ref.invalidate(expensesProvider);
         ref.invalidate(expenseSummaryProvider);
         ref.invalidate(expenseAnalyticsProvider);
+        ref.invalidate(unifiedTimelineProvider);
         break;
       case 'medication':
         ref.invalidate(medicationsProvider);
@@ -668,9 +673,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         break;
       case 'calendar':
       case 'shopping':
-      case 'bill':
-        // These are StatefulWidgets or don't have cached providers to invalidate, 
-        // they fetch on initState.
         break;
     }
   }

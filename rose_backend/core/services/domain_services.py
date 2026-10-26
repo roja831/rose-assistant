@@ -543,17 +543,30 @@ def emit_domain_sync_event(module: str, action: str, record_id: str | None = Non
                     user_id, module_lower, action_lower, record_id,
                     (payload or {}).get("title") or (payload or {}).get("name")
                 )
+                if module_lower in ("bill", "bills"):
+                    await broadcast_domain_change(
+                        user_id, "expense", action_lower, record_id,
+                        (payload or {}).get("title") or (payload or {}).get("name")
+                    )
+                elif module_lower in ("expense", "expenses"):
+                    await broadcast_domain_change(
+                        user_id, "bill", action_lower, record_id,
+                        (payload or {}).get("title") or (payload or {}).get("name")
+                    )
         except Exception as _e:
             logger.debug(f"[DOMAIN_SYNC] WebSocket push skipped: {_e}")
 
     try:
-        loop = _asyncio.get_event_loop()
-        if loop.is_running():
+        try:
+            loop = _asyncio.get_running_loop()
+        except RuntimeError:
+            loop = _asyncio.get_event_loop()
+        if loop and loop.is_running():
             _asyncio.ensure_future(_push())
-        else:
+        elif loop:
             loop.run_until_complete(_push())
-    except Exception:
-        pass
+    except Exception as _e:
+        logger.debug(f"[DOMAIN_SYNC] push loop error: {_e}")
 
 
 async def purge_memory_for_record(
@@ -3271,9 +3284,8 @@ async def _process_timeline(action: str, entities: dict, user_id: str, db: Async
             target_date = now_local.date()
             if now_local.hour >= 6:
                 target_date += timedelta(days=1)
-            target_local = datetime.combine(target_date, datetime.min.time().replace(hour=6, minute=0), tzinfo=zone)
-            dt_utc = target_local.astimezone(timezone.utc).replace(tzinfo=None)
-            datetime_str = dt_utc.strftime("%Y-%m-%d %H:%M:%S")
+            target_local = datetime.combine(target_date, datetime.min.time().replace(hour=6, minute=0))
+            datetime_str = target_local.strftime("%Y-%m-%d %H:%M:%S")
 
         dt = _safe_parse_dt(datetime_str) if datetime_str else datetime.utcnow()
         te_type = entities.get("type", "routine")
@@ -3643,7 +3655,7 @@ async def _process_habit(action: str, entities: dict, user_id: str, db: AsyncSes
         )
         db.add(habit)
 
-        # Also add a corresponding TimelineEvent routine
+        # Also add a corresponding TimelineEvent routine using user wall-clock local time
         zone = ZoneInfo("Asia/Kolkata")
         target_d = datetime.now(zone).date()
         hr, mn = 22, 0
@@ -3652,15 +3664,14 @@ async def _process_habit(action: str, entities: dict, user_id: str, db: AsyncSes
             hr, mn = int(p_time[0]), int(p_time[1])
         except Exception:
             pass
-        dt_local = datetime.combine(target_d, datetime.min.time().replace(hour=hr, minute=mn), tzinfo=zone)
-        dt_utc = dt_local.astimezone(timezone.utc).replace(tzinfo=None)
+        dt_local = datetime.combine(target_d, datetime.min.time().replace(hour=hr, minute=mn))
         te = TimelineEvent(
             id=str(uuid.uuid4()),
             user_id=user_id,
             title=habit.title,
             type="routine",
             recurrence=freq,
-            start_time=dt_utc,
+            start_time=dt_local,
             reminders_enabled=True,
             call_reminders=True,
             reminder_channel="both",

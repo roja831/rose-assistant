@@ -20,6 +20,7 @@ import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter_callkit_incoming/entities/call_event.dart';
 import 'features/chat/providers/chat_provider.dart';
 import 'features/expenses/screens/expenses_screen.dart';
+import 'features/bills/screens/bills_screen.dart';
 import 'features/medications/screens/medications_screen.dart';
 import 'features/inventory/screens/inventory_screen.dart';
 import 'features/timeline/screens/timeline_screen.dart';
@@ -488,13 +489,15 @@ class _RoseAppState extends ConsumerState<RoseApp> {
   Widget build(BuildContext context) {
     ref.listen<AsyncValue<String>>(chatIntentProvider, (previous, next) {
       if (next.hasValue && next.value != null && next.value!.isNotEmpty) {
-        final intent = next.value!;
+        final intent = next.value!.toLowerCase();
         if (intent == 'task') {
           ref.invalidate(unifiedTimelineProvider);
-        } else if (intent == 'expense') {
+        } else if (intent.contains('expense') || intent.contains('bill')) {
+          ref.invalidate(billsProvider);
           ref.invalidate(expensesProvider);
           ref.invalidate(expenseSummaryProvider);
           ref.invalidate(expenseAnalyticsProvider);
+          ref.invalidate(unifiedTimelineProvider);
         } else if (intent == 'medication') {
           ref.invalidate(medicationsProvider);
           ref.invalidate(adherenceProvider);
@@ -504,18 +507,16 @@ class _RoseAppState extends ConsumerState<RoseApp> {
         } else if (intent == 'shopping') {
           ref.invalidate(inventoryProvider);
           ref.invalidate(unifiedTimelineProvider);
-        } else if (intent == 'bill' || intent == 'reminder') {
+        } else if (intent == 'reminder') {
           ref.invalidate(unifiedTimelineProvider);
         } else if (intent == 'calendar_event' || intent == 'birthday') {
           ref.invalidate(unifiedTimelineProvider);
-        } else if (intent == 'timeline' || intent == 'calendar' || intent == 'calendar_event' ||
-            intent == 'birthday' || intent == 'routine' || intent == 'habit') {
+        } else if (intent == 'timeline' || intent == 'calendar' ||
+            intent == 'routine' || intent == 'habit') {
           ref.invalidate(unifiedTimelineProvider);
         } else if (intent == 'memory') {
           ref.invalidate(memoryProvider);
         }
-        // shopping, bill, schedule_call, and phone/email intents are handled
-        // by their own screens via the ProactiveEventBus or direct refresh.
       }
     });
 

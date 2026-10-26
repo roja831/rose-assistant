@@ -433,15 +433,14 @@ async def _persist_detections(
                             hr, mn = int(p_time[0]), int(p_time[1])
                         except Exception:
                             pass
-                        dt_local = datetime.combine(target_d, datetime.min.time().replace(hour=hr, minute=mn), tzinfo=zone)
-                        dt_utc = dt_local.astimezone(timezone.utc).replace(tzinfo=None)
+                        dt_local = datetime.combine(target_d, datetime.min.time().replace(hour=hr, minute=mn))
                         te = TimelineEvent(
                             id=str(uuid.uuid4()),
                             user_id=user_id,
                             title=habit.title,
                             type="routine",
                             recurrence=h_freq,
-                            start_time=dt_utc,
+                            start_time=dt_local,
                             reminders_enabled=True,
                             call_reminders=True,
                             reminder_channel="both",

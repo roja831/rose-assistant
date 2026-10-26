@@ -1288,7 +1288,7 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
             }
 
     # ── Task Creation with Deadline: "submit DBMS assignment by Friday 5 PM", "finish project presentation before tomorrow"
-    is_task_word = bool(re.search(r"\b(assignment|homework|project|presentation|report|task|submission|paper|thesis|exam)\b", text, re.IGNORECASE))
+    is_task_word = bool(re.search(r"\b(assign?ments?|asignment|homework|project|presentation|report|task|submission|submit|paper|thesis|exam|attendance)\b", text, re.IGNORECASE))
     task_request = bool(re.search(r"\b(?:need|have|want)\s+to\s+(?:finish|complete|submit|prepare|do|work\s+on)\b", text, re.IGNORECASE))
     passive_assignment = re.search(
         r"\b(?:i\s+)?(?:have|got)\s+(?:an?\s+)?(.{2,70}?)\s+to\s+be\s+submitted\s+(?:on|by)\s+(.+)$",
@@ -1296,6 +1296,7 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
     )
     if passive_assignment and is_task_word:
         title = re.sub(r"^(?:my|the|an?)\s+", "", passive_assignment.group(1).strip(), flags=re.IGNORECASE)
+        title = re.sub(r"\basignment\b", "assignment", title, flags=re.IGNORECASE)
         return {"module": "task", "action": "create", "entities": {
             "title": title.strip(" .,").title(), "due_date": passive_assignment.group(2).strip(" .,")
         }}
@@ -1304,15 +1305,16 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
         re.search(r"\b(by|before|due|deadline|until)\b", text, re.IGNORECASE)
         or (task_request and task_date_phrase)
     ):
-        m_dl = re.search(r"\b(?:by|before|due(?:\s+on)?|until)\s+([a-zA-Z0-9\s:]+(?:am|pm|a\.m\.?|p\.m\.?)?)", text, re.IGNORECASE)
+        m_dl = re.search(r"\b(?:by|before|due(?:\s+on)?|until)\s+(.+)$", text, re.IGNORECASE)
         if not m_dl:
             m_dl = re.search(r"\b(tomorrow|today|tonight|next\s+\w+|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", text, re.IGNORECASE)
-        deadline = m_dl.group(1).strip() if m_dl else ""
+        deadline = m_dl.group(1).rstrip(". ") if m_dl else ""
         t_clean = re.sub(r"\b(?:i\s+)?(?:need\s+to|have\s+to|want\s+to|must|please)?\s*(?:submit|finish|prepare|hand\s+in|complete|do|work\s+on)\s+(?:the\s+|my\s+)?", "", text, flags=re.IGNORECASE)
         if deadline:
             t_clean = re.sub(rf"\b(?:by|before|due(?:\s+on)?|until)\s+{re.escape(deadline)}.*", "", t_clean, flags=re.IGNORECASE)
             t_clean = re.sub(r"\s+\b(?:today|tomorrow|tonight|next\s+\w+|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b.*$", "", t_clean, flags=re.IGNORECASE)
         t_clean = re.sub(r"^(?:my|the)\s+", "", t_clean, flags=re.IGNORECASE)
+        t_clean = re.sub(r"\basignment\b", "assignment", t_clean, flags=re.IGNORECASE)
         t_clean = re.sub(r"\s+", " ", t_clean).strip(" ,.-")
         return {
             "module": "task",
@@ -1321,7 +1323,7 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
         }
 
     # ── Task Completion: "I have finished the DBMS assignment", "mark project presentation as completed"
-    if re.search(r"\b(?:mark|complete|finished|done|completed)\b", text, re.IGNORECASE) and re.search(r"\b(assignment|homework|project|presentation|report|task|submission|paper|thesis|exam)\b", text, re.IGNORECASE):
+    if re.search(r"\b(?:mark|complete|finished|done|completed)\b", text, re.IGNORECASE) and re.search(r"\b(assign?ments?|asignment|homework|project|presentation|report|task|submission|submit|paper|thesis|exam|attendance)\b", text, re.IGNORECASE):
         m_task_done = re.search(
             r"\b(?:mark|complete|done)\s+(?:the\s+|my\s+)?([a-zA-Z0-9\s\-:]{2,80}?)(?:\s+as\s+)?(?:complete|completed|done|finished)\b|\b(?:i\s+have\s+)?(?:finished|completed)\s+(?:the\s+|my\s+)?([a-zA-Z0-9\s\-:]{2,80})\b",
             text,
@@ -1433,9 +1435,10 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
         clean_t = re.sub(r"^(?:please\s+)?(?:remind\s+me\s+to\s+|i\s+need\s+to\s+|i\s+have\s+to\s+|must\s+|can\s+you\s+remind\s+me\s+to\s+)", "", text, flags=re.IGNORECASE)
         clean_t = re.sub(r"\b(?:daily|everyday|every\s+day)\b", "", clean_t, flags=re.IGNORECASE)
         clean_t = re.sub(r"\b(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?:\s*(?:,|and)\s*(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))*\b", "", clean_t, flags=re.IGNORECASE)
-        clean_t = re.sub(r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?\b", "", clean_t, flags=re.IGNORECASE)
+        clean_t = re.sub(r"\b(?:at|by|around)\s+(?:around\s+|about\s+|a\s+)?\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?\b", "", clean_t, flags=re.IGNORECASE)
         clean_t = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)\b", "", clean_t, flags=re.IGNORECASE)
         clean_t = re.sub(r"\b[ap]\.?m\.?\b", "", clean_t, flags=re.IGNORECASE)
+        clean_t = re.sub(r"\b(?:at|by|around|for|on|in|a|the|to)\s*$", "", clean_t, flags=re.IGNORECASE).strip()
         clean_t = re.sub(r"\s+", " ", clean_t).strip(" ,.-")
 
         if clean_t and len(clean_t) >= 3:
@@ -1694,13 +1697,15 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
         }
 
     # ── Grocery / Inventory: checked BEFORE bill so "I need three packets of milk" never hits bill
-    try:
-        from app.intelligence.inventory_parser import parse_inventory_utterance
-        inv_actions = parse_inventory_utterance(text)
-        if inv_actions:
-            return inv_actions if len(inv_actions) > 1 else inv_actions[0]
-    except Exception as _e:
-        logger.debug(f"[ORCHESTRATOR] Inventory parser error: {_e}")
+    # GUARD: NEVER allow tasks, routines, medications, attendance, or homework to fall into inventory
+    if not re.search(r"\b(?:attendance|homework|assign|project|presentation|exam|submission|submit|medicine|medication|tablet|pill|routine|habit|bill|meeting|lecture|class|study|lab)\b", text, re.IGNORECASE):
+        try:
+            from app.intelligence.inventory_parser import parse_inventory_utterance
+            inv_actions = parse_inventory_utterance(text)
+            if inv_actions:
+                return inv_actions if len(inv_actions) > 1 else inv_actions[0]
+        except Exception as _e:
+            logger.debug(f"[ORCHESTRATOR] Inventory parser error: {_e}")
 
     # ── Bill Creation: requires BOTH the word "bill" AND a numeric amount
     # "I need to pay the electricity bill 1450 rupees" ✓

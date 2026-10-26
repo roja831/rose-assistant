@@ -61,13 +61,17 @@ async def create_bill(
         except ValueError:
             pass
 
+    amt = float(data.get("amount", 0))
     bill = Bill(
         id=str(uuid.uuid4()),
         user_id=user.id,
         name=data.get("name", "Unnamed Bill"),
-        amount=float(data.get("amount", 0)),
+        amount=amt,
+        amount_paid=0.0,
+        remaining_balance=amt,
         due_date=due_date,
         category=data.get("category", "Other"),
+        status="pending",
         is_paid=False,
         is_recurring=bool(data.get("is_recurring", False)),
     )
@@ -86,6 +90,7 @@ async def create_bill(
         )
 
     await broadcast_domain_change(user.id, "bill", "created", bill.id, bill.name)
+    await broadcast_domain_change(user.id, "expense", "updated", bill.id, bill.name)
     return _bill_dict(bill)
 
 

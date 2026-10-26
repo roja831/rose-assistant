@@ -502,26 +502,25 @@ async def save_extraction_to_db(user_id: str, intent: str, data: dict, db: Async
                 hr, mn = int(p_time[0]), int(p_time[1])
             except Exception:
                 pass
-            dt_local = datetime.combine(target_d, datetime.min.time().replace(hour=hr, minute=mn), tzinfo=zone)
-            dt_utc = dt_local.astimezone(timezone.utc).replace(tzinfo=None)
+            dt_local = datetime.combine(target_d, datetime.min.time().replace(hour=hr, minute=mn))
             te = TimelineEvent(
                 id=str(uuid.uuid4()),
                 user_id=user_id,
                 title=habit.title,
                 type="routine",
                 recurrence=h_freq,
-                start_time=dt_utc,
+                start_time=dt_local,
                 reminders_enabled=True,
                 call_reminders=True,
                 reminder_channel="both",
             )
             db.add(te)
 
-            if dt_utc:
+            if dt_local:
                 scheduler.schedule_timeline_reminders(
                     event_id=te.id,
                     title=te.title,
-                    trigger_time=dt_utc,
+                    trigger_time=dt_local,
                     reminder_minutes=5,
                     user_id=user_id,
                 )
@@ -2390,7 +2389,8 @@ async def _prepare_message_reply(request: Request, user: User, db: AsyncSession)
             str(item.get("module"))
             for item in (domain_result or {}).get("success", [])
             if item.get("module")
-        }),
+        } | ({ "expense" } if any(item.get("module") in ("bill", "bills") for item in (domain_result or {}).get("success", [])) else set())
+          | ({ "bill" } if any(item.get("module") in ("expense", "expenses") for item in (domain_result or {}).get("success", [])) else set())),
     }
 
 # A slow semantic extraction must never hold up the reply. It completes in the

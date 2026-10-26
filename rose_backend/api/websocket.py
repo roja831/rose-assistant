@@ -80,6 +80,10 @@ async def broadcast_domain_change(
         "calendar", "birthday", "reminder", "routine", "timeline",
     }:
         categories.append("timeline")
+    if module in {"bill", "bills"}:
+        categories.extend(["bill", "expense"])
+    elif module in {"expense", "expenses"}:
+        categories.extend(["expense", "bill"])
     items = [
         {"category": category, "id": record_id, "title": title}
         for category in dict.fromkeys(categories)

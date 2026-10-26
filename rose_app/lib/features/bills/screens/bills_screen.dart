@@ -1,12 +1,23 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../shared/widgets/glass_widgets.dart';
 import '../../../shared/widgets/module_scaffold.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/network/api_service.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../chat/providers/chat_provider.dart';
+import '../../expenses/screens/expenses_screen.dart' show expensesProvider, expenseSummaryProvider, expenseAnalyticsProvider;
 import 'package:intl/intl.dart';
+
+final billsProvider = FutureProvider<List<Bill>>((ref) async {
+  try {
+    final res = await ApiService.instance.get(ApiConstants.bills);
+    return (res.data as List).map((e) => Bill.fromJson(e)).toList();
+  } catch (_) {
+    return <Bill>[];
+  }
+});
 
 class Bill {
   final String id, name, category;
@@ -59,13 +70,13 @@ class Bill {
   }
 }
 
-class BillsScreen extends StatefulWidget {
+class BillsScreen extends ConsumerStatefulWidget {
   const BillsScreen({super.key});
   @override
-  State<BillsScreen> createState() => _BillsScreenState();
+  ConsumerState<BillsScreen> createState() => _BillsScreenState();
 }
 
-class _BillsScreenState extends State<BillsScreen> {
+class _BillsScreenState extends ConsumerState<BillsScreen> {
   List<Bill> _bills = [];
   bool _isLoading = true;
   StreamSubscription<String>? _domainChanges;
@@ -75,8 +86,19 @@ class _BillsScreenState extends State<BillsScreen> {
     super.initState();
     _load();
     _domainChanges = ChatIntentBroadcaster.instance.stream.listen((module) {
-      if ((module == 'bill' || module == 'expense') && mounted) _load();
+      final m = module.toLowerCase();
+      if ((m.contains('bill') || m.contains('expense')) && mounted) {
+        _invalidateAll();
+        _load();
+      }
     });
+  }
+
+  void _invalidateAll() {
+    ref.invalidate(billsProvider);
+    ref.invalidate(expensesProvider);
+    ref.invalidate(expenseSummaryProvider);
+    ref.invalidate(expenseAnalyticsProvider);
   }
 
   @override
@@ -179,7 +201,10 @@ class _BillsScreenState extends State<BillsScreen> {
                             onPressed: () async {
                               Navigator.pop(context);
                               await ApiService.instance.patch('${ApiConstants.bills}/${bill.id}/pay', data: {});
+                              _invalidateAll();
                               _load();
+                              ChatIntentBroadcaster.instance.emit('bill');
+                              ChatIntentBroadcaster.instance.emit('expense');
                             },
                             icon: const Icon(Icons.check_circle, color: Colors.white),
                             label: const Text('Mark Paid', style: TextStyle(color: Colors.white)),
@@ -209,7 +234,10 @@ class _BillsScreenState extends State<BillsScreen> {
                             } else {
                               await ApiService.instance.patch('${ApiConstants.bills}/${bill.id}', data: data);
                             }
+                            _invalidateAll();
                             _load();
+                            ChatIntentBroadcaster.instance.emit('bill');
+                            ChatIntentBroadcaster.instance.emit('expense');
                           },
                           child: Text(bill == null ? 'Save' : 'Update'),
                         ),
@@ -348,7 +376,9 @@ class _BillsScreenState extends State<BillsScreen> {
                                 },
                               );
                               if (ctx.mounted) Navigator.pop(ctx);
+                              _invalidateAll();
                               _load();
+                              ChatIntentBroadcaster.instance.emit('bill');
                               ChatIntentBroadcaster.instance.emit('expense');
                             } catch (e) {
                               if (ctx.mounted) {
@@ -454,7 +484,10 @@ class _BillsScreenState extends State<BillsScreen> {
       onDismissed: (_) async {
         try {
           await ApiService.instance.delete('${ApiConstants.bills}/${b.id}');
+          _invalidateAll();
           _load();
+          ChatIntentBroadcaster.instance.emit('bill');
+          ChatIntentBroadcaster.instance.emit('expense');
         } catch (err) {
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Failed to delete: $err')));

@@ -202,7 +202,8 @@ class _ExpensesScreenState extends ConsumerState<ExpensesScreen> {
   void initState() {
     super.initState();
     _domainChanges = ChatIntentBroadcaster.instance.stream.listen((module) {
-      if ((module == 'expense' || module == 'bill') && mounted) {
+      final m = module.toLowerCase();
+      if ((m.contains('expense') || m.contains('bill')) && mounted) {
         _invalidateAll();
       }
     });
@@ -224,6 +225,8 @@ class _ExpensesScreenState extends ConsumerState<ExpensesScreen> {
     try {
       await ApiService.instance.delete('${ApiConstants.expenses}/$id');
       _invalidateAll();
+      ChatIntentBroadcaster.instance.emit('expense');
+      ChatIntentBroadcaster.instance.emit('bill');
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -346,6 +349,8 @@ class _ExpensesScreenState extends ConsumerState<ExpensesScreen> {
                                 );
                               }
                               _invalidateAll();
+                              ChatIntentBroadcaster.instance.emit('expense');
+                              ChatIntentBroadcaster.instance.emit('bill');
                               if (context.mounted) Navigator.pop(context);
                             } catch (e) {
                               if (!context.mounted) return;
