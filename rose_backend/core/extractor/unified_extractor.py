@@ -404,18 +404,51 @@ async def _persist_detections(
 
                 elif category == "habit":
                     try:
+                        h_title = str(data.get("title") or title).strip().title()
+                        h_freq = data.get("frequency") or "daily"
+                        h_time = data.get("time") or "09:00"
                         habit = Habit(
                             id=str(uuid.uuid4()),
                             user_id=user_id,
-                            title=data.get("title", title),
+                            title=h_title,
                             description=data.get("description"),
-                            frequency=data.get("frequency"),
+                            frequency=h_freq,
+                            time=h_time,
                             context=data.get("context"),
+                            is_active=True,
+                            reminders_enabled=True,
+                            call_reminders=True,
+                            reminder_channel="both",
                         )
                         db.add(habit)
                         entity_id = habit.id
-                        # Surface a daily habit reminder on the front-end Reminders
-                        # screen (next 9:00 AM UTC) when still in the future.
+
+                        # Also add TimelineEvent routine so it appears on timeline daily
+                        from zoneinfo import ZoneInfo
+                        zone = ZoneInfo("Asia/Kolkata")
+                        target_d = datetime.now(zone).date()
+                        hr, mn = 9, 0
+                        try:
+                            p_time = str(h_time).split(":")
+                            hr, mn = int(p_time[0]), int(p_time[1])
+                        except Exception:
+                            pass
+                        dt_local = datetime.combine(target_d, datetime.min.time().replace(hour=hr, minute=mn), tzinfo=zone)
+                        dt_utc = dt_local.astimezone(timezone.utc).replace(tzinfo=None)
+                        te = TimelineEvent(
+                            id=str(uuid.uuid4()),
+                            user_id=user_id,
+                            title=habit.title,
+                            type="routine",
+                            recurrence=h_freq,
+                            start_time=dt_utc,
+                            reminders_enabled=True,
+                            call_reminders=True,
+                            reminder_channel="both",
+                        )
+                        db.add(te)
+
+                        # Surface habit reminder
                         try:
                             from datetime import timedelta as _td
                             _hh9 = datetime.utcnow().replace(hour=9, minute=0, second=0, microsecond=0)

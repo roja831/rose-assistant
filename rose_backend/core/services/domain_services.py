@@ -1605,6 +1605,10 @@ async def _process_bill(action: str, entities: dict, user_id: str, db: AsyncSess
         if not name.strip():
             return {"status": "error", "message": "Please provide the bill name before I save it."}
 
+        is_already_paid = bool(entities.get("is_paid") or entities.get("status") == "paid" or (re.search(r"\b(?:i\s+)?(?:have\s+|already\s+)?paid\b", raw_user_text, re.IGNORECASE) and not re.search(r"\b(?:need\s+to|have\s+to|not\s+paid|unpaid)\b", raw_user_text, re.IGNORECASE)))
+        if is_already_paid:
+            return await _process_bill("mark_paid", entities, user_id, db, skip_duplicate_check=skip_duplicate_check, raw_user_text=raw_user_text)
+
         is_estimated = (amount <= 0) or ("don't know" in str(raw_user_text).lower() or "not sure" in str(raw_user_text).lower())
         
         # Parse due date
@@ -1624,15 +1628,9 @@ async def _process_bill(action: str, entities: dict, user_id: str, db: AsyncSess
                 except Exception as _tp_err:
                     logger.debug(f"[BILL] temporal_parser failed: {_tp_err}")
 
+        # If user didn't specify any date, today's date should be set
         if bill_due is None:
-            now = datetime.utcnow()
-            try:
-                bill_due = now.replace(day=25, hour=6, minute=0, second=0, microsecond=0)
-                if bill_due < now:
-                    bill_due = bill_due.replace(month=now.month + 1 if now.month < 12 else 1,
-                                                year=now.year if now.month < 12 else now.year + 1)
-            except ValueError:
-                bill_due = now
+            bill_due = datetime.utcnow()
 
         is_recurring_val = bool(entities.get("recurring") or entities.get("is_recurring") or "every month" in str(raw_user_text).lower())
         category = entities.get("category") or _resolve_expense_category(name)
@@ -3721,8 +3719,17 @@ async def _process_habit(action: str, entities: dict, user_id: str, db: AsyncSes
             stmt = stmt.where(Habit.title.ilike(f"%{title}%"))
         h = (await db.execute(stmt)).scalars().first()
         if h:
+            del_title = h.title
             await db.delete(h)
-            return {"status": "success", "message": f"Deleted habit '{h.title}'."}
+            # Also clean up mirrored TimelineEvent routines
+            te_stmt = select(TimelineEvent).where(
+                TimelineEvent.user_id == user_id,
+                TimelineEvent.type == "routine",
+                TimelineEvent.title.ilike(f"%{del_title}%")
+            )
+            for te in (await db.execute(te_stmt)).scalars().all():
+                await db.delete(te)
+            return {"status": "success", "message": f"Deleted habit '{del_title}'."}
         return {"status": "error", "message": f"Could not find habit '{title}'."}
     return {"status": "error", "message": "Unknown action"}
 

@@ -48,7 +48,7 @@ class Bill {
       amount: amt, 
       amountPaid: paid,
       remainingBalance: rem,
-      dueDate: DateTime.parse(j['due_date']).toLocal(), 
+      dueDate: j['due_date'] != null ? DateTime.parse(j['due_date']).toLocal() : DateTime.now(), 
       isPaid: j['is_paid'] ?? false,
       isRecurring: j['is_recurring'] ?? false,
       isEstimated: j['is_estimated'] ?? false,

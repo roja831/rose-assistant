@@ -124,7 +124,7 @@ def _contains_multiple_domains(message: str) -> bool:
     domain_patterns = (
         r"\b(task|assignment|homework|deadline|submit|submission)\b",
         r"\b(tablets?|pills?|medicine|medication|dose|dosage|capsule|calcium|vitamin|metformin|atorvastatin|drops?|syrup)\b",
-        r"\b(expense|spent|spend|cost|paid|rupees?|dollars?|\$|₹)\b",
+        r"\b(expense|expenses|spent|spend|cost)\b",
         r"\b(bill|electricity|internet bill|rent|emi|recharge)\b",
         r"\b(inventory|stock|groceries|shopping list|need to buy|ran out)\b",
         r"\b(appointment|birthday|anniversary|meeting|calendar event)\b",
@@ -1197,15 +1197,29 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
 
     # A medication reminder is the medication schedule itself, not a generic
     # reminder row. Keep the medication page and its scheduler in sync.
+    # ── Medication Deletion: "delete Amoxicillin medication" / "remove paracetamol tablet"
     m_med_delete = re.search(
-        r"\b(?:delete|remove|cancel)\s+(?:the\s+)?(.+?)\s+reminder\b",
+        r"\b(?:delete|remove|cancel)\s+(?:the\s+)?(?:medication\s+|medicine\s+|tablet\s+|pill\s+)?([a-zA-Z0-9\s]+?)(?:\s+(?:medication|medicine|tablet|pill|reminder))?$",
         text,
         re.IGNORECASE,
     )
-    if m_med_delete and re.search(r"\b(?:medicine|medication|tablet|pill|vitamin|mg|mcg)\b", text, re.IGNORECASE):
-        med_name = re.sub(r"\b(?:medicine|medication|tablet|pill|reminder)\b", "", m_med_delete.group(1), flags=re.IGNORECASE).strip()
-        if med_name:
-            return {"module": "medication", "action": "delete", "entities": {"name": med_name}}
+    if m_med_delete and re.search(r"\b(?:medicine|medication|tablet|pill|vitamin|amoxicillin|paracetamol|aspirin|calcium|dolo|insulin|metformin|azithromycin|omega|cpm|cough\s+syrup|mg|mcg)\b", text, re.IGNORECASE):
+        med_name = m_med_delete.group(1).strip()
+        med_name = re.sub(r"\b(?:medicine|medication|tablet|pill|reminder)\b", "", med_name, flags=re.IGNORECASE).strip()
+        if med_name and med_name.lower() not in {"that", "this", "it"}:
+            return {"module": "medication", "action": "delete", "entities": {"name": med_name.title()}}
+
+    # ── Habit Deletion: "delete habit going to college" / "remove habit reading books"
+    m_habit_del = re.search(
+        r"\b(?:delete|remove|cancel)\s+(?:the\s+)?(?:habit\s+of\s+|habit\s+)?(.+?)(?:\s+habit)?$",
+        text,
+        re.IGNORECASE,
+    )
+    if m_habit_del and re.search(r"\bhabit\b", text, re.IGNORECASE):
+        raw_h = m_habit_del.group(1).strip()
+        raw_h = re.sub(r"^(?:habit\s+of\s+|of\s+|habit\s+)", "", raw_h, flags=re.IGNORECASE).strip()
+        if raw_h and raw_h.lower() not in {"that", "this", "it"}:
+            return {"module": "habit", "action": "delete", "entities": {"title": raw_h.title()}}
 
     # ── Household Shopping & Home Inventory (Full NL Understanding) ───────────
     _inv_signals = (
@@ -1216,7 +1230,7 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
         r"we\s+used\s+\d+|only\s+\d+.+left|i\s+bought|we\s+bought|remove\s+.+\s+from\s+(?:my\s+)?(?:shopping\s+)?list|"
         r"change\s+(?:the\s+)?[a-z\s]+(?:\s+quantity)?\s+to\s+\d+)\b"
     )
-    if re.search(_inv_signals, text, re.IGNORECASE) and not re.search(r"\b(?:rupees|rs|inr|₹|medicine|medication|tablet|bill|task|appointment)\b", text, re.IGNORECASE):
+    if re.search(_inv_signals, text, re.IGNORECASE) and not re.search(r"\b(?:rupees|rs|inr|₹|medicine|medication|tablet|bill|task|appointment|attendance|submit|daily|everyday|habit|routine|homework|assignment)\b", text, re.IGNORECASE):
         from app.intelligence.inventory_parser import parse_inventory_utterance
         inv_actions = parse_inventory_utterance(text)
         if inv_actions:
@@ -1232,6 +1246,15 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
         title = (m_task_delete.group(1) or m_task_delete.group(2) or "").strip()
         if title and title.lower() not in {"that", "this", "it"}:
             return {"module": "task", "action": "delete", "entities": {"title": title.title()}}
+
+    # ── Bill Deletion: "delete electricity bill" / "delete current bill" / "cancel wifi bill"
+    m_bill_del = re.search(
+        r"\b(?:delete|remove|cancel)\s+(?:the\s+)?([a-zA-Z\s]{1,30}?bill)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_bill_del:
+        return {"module": "bill", "action": "delete", "entities": {"name": m_bill_del.group(1).strip().title()}}
 
     m_local_bill_paid = re.search(
         r"\b([a-zA-Z][a-zA-Z\s]{1,30}?)\s+(?:bill\s+)?(?:adachu|adachchu|paid)\b",
@@ -1336,6 +1359,43 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
     # "remind me to mark attendance daily at 10 p.m.", "submit attendance daily at 10 p.m.",
     # "mark attendance on Monday, Tuesday, Wednesday at 10 pm", "remind me to submit attendance everyday at 10 pm"
     _is_med_kw = bool(re.search(r"\b(medicine|tablet|pill|paracetamol|aspirin|calcium|vitamin|capsule|dose|dosage|mg|ml|medication|drug|prescribe)\b", text, re.IGNORECASE))
+
+    # ── Habit Detection: "I have the habit of going to college at 9 a.m." / "habit of reading books daily at 10 pm"
+    m_habit = re.search(
+        r"\b(?:i\s+have\s+(?:the\s+|a\s+)?habit\s+of|my\s+habit\s+is(?:\s+to)?|habit\s+of)\s+(.+?)(?:\s+(?:daily|everyday|every\s+day))?(?:\s+(?:at|by|around\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?)))?(?:\s+(?:daily|everyday|every\s+day))?\s*$",
+        text,
+        re.IGNORECASE,
+    )
+    if m_habit and not _is_med_kw:
+        raw_act = m_habit.group(1).strip()
+        raw_act = re.sub(r"^(?:of\s+|to\s+)", "", raw_act, flags=re.IGNORECASE).strip()
+        raw_act = re.sub(r"\b(?:daily|everyday|every\s+day)\b", "", raw_act, flags=re.IGNORECASE).strip()
+        raw_act = re.sub(r"\b(?:at|by|around)\b$", "", raw_act, flags=re.IGNORECASE).strip()
+        time_raw = m_habit.group(2)
+        t_str = "09:00"
+        if time_raw:
+            tm = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.?|p\.m\.?)?", time_raw, re.IGNORECASE)
+            if tm:
+                hr = int(tm.group(1))
+                mn = int(tm.group(2) or 0)
+                sfx = (tm.group(3) or "").lower().replace(".", "")
+                if sfx == "pm" and hr != 12:
+                    hr += 12
+                elif sfx == "am" and hr == 12:
+                    hr = 0
+                t_str = f"{hr:02d}:{mn:02d}"
+        clean_title = raw_act.title()
+        if clean_title:
+            return {
+                "module": "habit",
+                "action": "create",
+                "entities": {
+                    "title": clean_title,
+                    "time": t_str,
+                    "frequency": "daily",
+                }
+            }
+
     _has_rec_signal = bool(re.search(r"\b(?:daily|everyday|every\s+day|every\s+(?:morning|evening|night|afternoon))\b", text, re.IGNORECASE))
     _has_weekdays = bool(re.search(r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", text, re.IGNORECASE))
 
@@ -1583,6 +1643,7 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
             )
     if m_routine:
         raw_item = m_routine.group(1).strip()
+        raw_item = re.sub(r"^(?:habit\s+of\s+|of\s+|to\s+)", "", raw_item, flags=re.IGNORECASE).strip()
         time_raw = m_routine.group(2).strip()
         tm = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.?|p\.m\.?)?", time_raw, re.IGNORECASE)
         hr, mn = 13, 0

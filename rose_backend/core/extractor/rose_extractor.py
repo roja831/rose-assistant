@@ -384,9 +384,11 @@ Return ONLY valid JSON (no markdown) or null:
 {{
   "name": "<medicine name>",
   "dosage": "<amount with unit, e.g. '2 tablets', '5 drops', '10 ml'>",
+  "dose_quantity": "<number of units, e.g. '1' or '2'>",
   "time": "<12-hour format with AM/PM, e.g. '8:00 AM' or '8:00 AM, 7:00 PM'>",
   "frequency": "<once daily|twice daily|thrice daily|weekly|specific days|as needed>",
   "days": "<all|weekdays|weekends|Monday Wednesday Friday|etc>",
+  "food_instruction": "<Before food|After food|With food|Empty stomach|null>",
   "instructions": "<with food|before food|after food|with water|etc or null>"
 }}"""
 
@@ -394,6 +396,22 @@ Return ONLY valid JSON (no markdown) or null:
     try:
         result = parse_json_response(response)
         if result and isinstance(result, dict) and result.get("name"):
+            # Ensure food_instruction is populated
+            if not result.get("food_instruction") and result.get("instructions"):
+                inst_l = str(result["instructions"]).lower()
+                if "before food" in inst_l or "before meal" in inst_l:
+                    result["food_instruction"] = "Before food"
+                elif "after food" in inst_l or "after meal" in inst_l:
+                    result["food_instruction"] = "After food"
+                elif "with food" in inst_l or "with meal" in inst_l:
+                    result["food_instruction"] = "With food"
+                elif "empty stomach" in inst_l:
+                    result["food_instruction"] = "Empty stomach"
+            # Ensure dose_quantity is populated
+            if not result.get("dose_quantity") and result.get("dosage"):
+                m_q = re.search(r"\b(\d+(?:\.\d+)?)\b", str(result["dosage"]))
+                if m_q:
+                    result["dose_quantity"] = m_q.group(1)
             return result
         return None
     except Exception:
@@ -540,7 +558,7 @@ For "already paid" / "I paid" / "paid today" bills:
 
 For upcoming/pending bills:
 - Set is_paid to false
-- Set due_date appropriately
+- Set due_date appropriately (if no date is mentioned by user, use today's ISO date)
 - Set create_expense to false
 
 CRITICAL: Return null if no bill or payment is mentioned.
@@ -561,6 +579,8 @@ Return ONLY valid JSON or null:
     try:
         result = parse_json_response(response)
         if result and isinstance(result, dict) and result.get("name"):
+            if not result.get("is_paid") and not result.get("due_date"):
+                result["due_date"] = datetime.utcnow().strftime("%Y-%m-%d")
             return result
         return None
     except Exception:

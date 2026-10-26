@@ -334,15 +334,51 @@ async def save_extraction_to_db(user_id: str, intent: str, data: dict, db: Async
         elif intent == "medication":
             # Time stored as extracted (12-hour AM/PM format from extractor)
             med_time = (data.get("time") or "8:00 AM").strip()
+
+            # Extract food instruction if present or parse from instructions
+            food_inst = data.get("food_instruction")
+            food_timing = data.get("food_timing")
+            inst_text = str(data.get("instructions") or "").lower()
+            if not food_inst:
+                if "before food" in inst_text or "before meal" in inst_text:
+                    food_inst = "Before food"
+                    food_timing = "before_food"
+                elif "after food" in inst_text or "after meal" in inst_text:
+                    food_inst = "After food"
+                    food_timing = "after_food"
+                elif "with food" in inst_text or "with meal" in inst_text:
+                    food_inst = "With food"
+                    food_timing = "with_food"
+                elif "empty stomach" in inst_text:
+                    food_inst = "Empty stomach"
+                    food_timing = "empty_stomach"
+
+            # Extract dose quantity & unit
+            dose_qty = data.get("dose_quantity")
+            dose_unit = data.get("dose_unit")
+            dosage_str = str(data.get("dosage") or "")
+            if not dose_qty and dosage_str:
+                m_qty = re.search(r"\b(\d+(?:\.\d+)?)\s*(tablets?|pills?|capsules?|drops?|ml|puffs?)?\b", dosage_str, re.IGNORECASE)
+                if m_qty:
+                    dose_qty = m_qty.group(1)
+                    if m_qty.group(2):
+                        dose_unit = m_qty.group(2).lower()
+
             med = Medication(
                 id=str(uuid.uuid4()),
                 user_id=user_id,
                 name=data.get("name") or "",
-                dosage=data.get("dosage") or "",
+                dosage=dosage_str,
+                strength=data.get("strength"),
+                dose_quantity=str(dose_qty or "1"),
+                dose_unit=dose_unit or "tablet",
                 time=med_time,
                 frequency=data.get("frequency") or "once daily",
                 days=data.get("days"),
+                food_instruction=food_inst,
+                food_timing=food_timing,
                 instructions=data.get("instructions"),
+                is_active=True,
             )
             db.add(med)
 
@@ -435,6 +471,63 @@ async def save_extraction_to_db(user_id: str, intent: str, data: dict, db: Async
                 await _add_user_reminder_row(
                     db, user_id, f"{te.title} starts soon", "daily_checkins",
                     dt - timedelta(minutes=5),
+                )
+
+        elif intent == "habit":
+            h_time = (data.get("time") or "09:00").strip()
+            h_title = (data.get("title") or data.get("name") or "").strip().title()
+            h_freq = data.get("frequency") or "daily"
+            habit = Habit(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                title=h_title,
+                description=data.get("description"),
+                frequency=h_freq,
+                time=h_time,
+                days=data.get("days"),
+                is_active=True,
+                reminders_enabled=True,
+                call_reminders=True,
+                reminder_channel="both",
+            )
+            db.add(habit)
+
+            # Mirror to TimelineEvent routine so it appears on the timeline page daily
+            from zoneinfo import ZoneInfo
+            zone = ZoneInfo("Asia/Kolkata")
+            target_d = datetime.now(zone).date()
+            hr, mn = 9, 0
+            try:
+                p_time = h_time.split(":")
+                hr, mn = int(p_time[0]), int(p_time[1])
+            except Exception:
+                pass
+            dt_local = datetime.combine(target_d, datetime.min.time().replace(hour=hr, minute=mn), tzinfo=zone)
+            dt_utc = dt_local.astimezone(timezone.utc).replace(tzinfo=None)
+            te = TimelineEvent(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                title=habit.title,
+                type="routine",
+                recurrence=h_freq,
+                start_time=dt_utc,
+                reminders_enabled=True,
+                call_reminders=True,
+                reminder_channel="both",
+            )
+            db.add(te)
+
+            if dt_utc:
+                scheduler.schedule_timeline_reminders(
+                    event_id=te.id,
+                    title=te.title,
+                    trigger_time=dt_utc,
+                    reminder_minutes=5,
+                    user_id=user_id,
+                )
+                await _add_user_reminder_row(
+                    db, user_id, f"Habit: {habit.title}", "daily_checkins",
+                    dt_utc - timedelta(minutes=5),
                 )
 
         elif intent == "inventory":
