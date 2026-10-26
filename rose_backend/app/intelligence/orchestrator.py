@@ -121,6 +121,8 @@ def _is_conversational(message: str) -> bool:
 def _contains_multiple_domains(message: str) -> bool:
     """Keep mixed-domain messages on the multi-action extraction path."""
     text = (message or "").lower()
+    # Strip leading carrier phrase "remind me to" / "notify me to" so it doesn't artificially count as a domain
+    text_clean = re.sub(r"^(?:please\s+)?(?:can\s+you\s+)?(?:remind|notify|alert)\s+me\s+(?:to\s+)?", "", text).strip()
     domain_patterns = (
         r"\b(task|assignment|homework|deadline|submit|submission)\b",
         r"\b(tablets?|pills?|medicine|medication|dose|dosage|capsule|calcium|vitamin|metformin|atorvastatin|drops?|syrup)\b",
@@ -130,7 +132,7 @@ def _contains_multiple_domains(message: str) -> bool:
         r"\b(appointment|birthday|anniversary|meeting|calendar event)\b",
         r"\b(remind me|reminder|alarm|notify me)\b",
     )
-    return sum(bool(re.search(pattern, text)) for pattern in domain_patterns) >= 2
+    return sum(bool(re.search(pattern, text_clean)) for pattern in domain_patterns) >= 2
 
 
 def _chat_plan() -> list[dict]:
@@ -1308,6 +1310,7 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
     # ── Task Creation with Deadline: "submit DBMS assignment by Friday 5 PM", "finish project presentation before tomorrow"
     is_task_word = bool(re.search(r"\b(assign?ments?|asignment|homework|project|presentation|report|task|submission|submit|paper|thesis|exam|attendance)\b", text, re.IGNORECASE))
     task_request = bool(re.search(r"\b(?:need|have|want)\s+to\s+(?:finish|complete|submit|prepare|do|work\s+on)\b", text, re.IGNORECASE))
+    task_remind_request = bool(re.search(r"\b(?:remind\s+me(?:\s+to)?|remember\s+to)\s+(?:finish|complete|submit|prepare|do|work\s+on)\b", text, re.IGNORECASE))
     passive_assignment = re.search(
         r"\b(?:i\s+)?(?:have|got)\s+(?:an?\s+)?(.{2,70}?)\s+to\s+be\s+submitted\s+(?:on|by)\s+(.+)$",
         text, re.IGNORECASE,
@@ -1321,23 +1324,42 @@ def detect_write_command(message: str, today: str | None = None) -> dict | list[
     task_date_phrase = bool(re.search(r"\b(?:tomorrow|today|tonight|next\s+\w+|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", text, re.IGNORECASE))
     if is_task_word and (
         re.search(r"\b(by|before|due|deadline|until)\b", text, re.IGNORECASE)
-        or (task_request and task_date_phrase)
+        or ((task_request or task_remind_request) and task_date_phrase)
     ):
         m_dl = re.search(r"\b(?:by|before|due(?:\s+on)?|until)\s+(.+)$", text, re.IGNORECASE)
         if not m_dl:
             m_dl = re.search(r"\b(tomorrow|today|tonight|next\s+\w+|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", text, re.IGNORECASE)
         deadline = m_dl.group(1).rstrip(". ") if m_dl else ""
-        t_clean = re.sub(r"\b(?:i\s+)?(?:need\s+to|have\s+to|want\s+to|must|please)?\s*(?:submit|finish|prepare|hand\s+in|complete|do|work\s+on)\s+(?:the\s+|my\s+)?", "", text, flags=re.IGNORECASE)
+        t_clean = re.sub(r"\b(?:please\s+)?(?:can\s+you\s+)?(?:remind\s+me(?:\s+to)?|i\s+need\s+to|i\s+have\s+to|want\s+to|must)\s*(?:submit|finish|prepare|hand\s+in|complete|do|work\s+on)\s+(?:the\s+|my\s+)?", "", text, flags=re.IGNORECASE)
         if deadline:
             t_clean = re.sub(rf"\b(?:by|before|due(?:\s+on)?|until)\s+{re.escape(deadline)}.*", "", t_clean, flags=re.IGNORECASE)
             t_clean = re.sub(r"\s+\b(?:today|tomorrow|tonight|next\s+\w+|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b.*$", "", t_clean, flags=re.IGNORECASE)
         t_clean = re.sub(r"^(?:my|the)\s+", "", t_clean, flags=re.IGNORECASE)
+        t_clean = re.sub(r"\b(?:as|an?)\s+(?:assignment|task)\b", "assignment", t_clean, flags=re.IGNORECASE)
         t_clean = re.sub(r"\basignment\b", "assignment", t_clean, flags=re.IGNORECASE)
         t_clean = re.sub(r"\s+", " ", t_clean).strip(" ,.-")
+
+        # Split deadline into date and time
+        time_val = None
+        date_val = deadline
+        from core.memory.task_manager import resolve_time_from_text
+        extracted_tm = resolve_time_from_text(deadline)
+        if extracted_tm:
+            time_val = extracted_tm
+            date_val = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)\b", "", deadline, flags=re.IGNORECASE)
+            date_val = re.sub(r"\b(?:by|at|before|due(?:\s+on)?|until)\s*", "", date_val, flags=re.IGNORECASE).strip(" ,.-")
+
+        ent = {"title": t_clean.title() if t_clean else "Task"}
+        if date_val:
+            ent["date"] = date_val
+            ent["due_date"] = date_val
+        if time_val:
+            ent["time"] = time_val
+
         return {
             "module": "task",
             "action": "create",
-            "entities": {"title": t_clean.title() if t_clean else "Task", "due_date": deadline}
+            "entities": ent
         }
 
     # ── Task Completion: "I have finished the DBMS assignment", "mark project presentation as completed"

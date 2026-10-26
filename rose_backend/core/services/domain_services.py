@@ -715,14 +715,46 @@ async def _process_task(action: str, entities: dict, user_id: str, db: AsyncSess
     title = _clean_record_title(entities.get("title") or entities.get("name") or "")
     date_str = entities.get("date") or entities.get("due_date")
     time_str = entities.get("time")
-    
-    # Combine date and time to parse deadline (default 6:00 AM if no time specified)
-    if not time_str:
+
+    # 1. Extract embedded time from date_str if time_str was not explicitly passed
+    extracted_t = None
+    if date_str:
+        from core.memory.task_manager import resolve_time_from_text
+        extracted_t = resolve_time_from_text(str(date_str))
+        if extracted_t and not time_str:
+            time_str = extracted_t
+            # Remove the time portion from date_str
+            date_str = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)\b", "", str(date_str), flags=re.I)
+            date_str = re.sub(r"\b(?:by|at|before|due(?:\s+on)?|until)\s+", "", str(date_str), flags=re.I).strip(" ,.-")
+
+    # 2. Normalize date if relative
+    normalized_date = None
+    if date_str:
+        try:
+            from app.intelligence.temporal_parser import normalize_date
+            normalized_date = normalize_date(str(date_str))
+            if normalized_date:
+                date_str = normalized_date
+        except Exception:
+            pass
+
+    # 3. Normalize time if present
+    if time_str:
+        try:
+            from app.intelligence.temporal_parser import normalize_time
+            norm_t = normalize_time(str(time_str))
+            if norm_t:
+                time_str = norm_t
+        except Exception:
+            pass
+    elif action == "create":
+        # Default to 06:00 only for create if no time is specified
         time_str = "06:00"
 
     datetime_str = None
     if date_str:
-        datetime_str = f"{date_str} {time_str}"
+        t_component = time_str or "06:00"
+        datetime_str = f"{date_str} {t_component}"
     else:
         # Default to 6:00 AM: today if before 6 AM local time, else tomorrow
         zone = ZoneInfo("Asia/Kolkata")
@@ -735,14 +767,6 @@ async def _process_task(action: str, entities: dict, user_id: str, db: AsyncSess
         datetime_str = dt.strftime("%Y-%m-%d %H:%M:%S")
 
     dt = _safe_parse_dt(datetime_str) if datetime_str else None
-    if date_str and not dt:
-        try:
-            from app.intelligence.temporal_parser import normalize_date
-            normalized_date = normalize_date(str(date_str))
-            if normalized_date:
-                dt = _safe_parse_dt(f"{normalized_date} {time_str}")
-        except Exception:
-            pass
 
     if action == "create":
         # A task without a real name is untrackable, and a date is not a name.
@@ -838,8 +862,20 @@ async def _process_task(action: str, entities: dict, user_id: str, db: AsyncSess
             return {"status": "error", "message": f"Could not find a task matching '{title}' to update."}
         
         if "date" in entities or "due_date" in entities or "time" in entities:
+            if date_str and not entities.get("time") and not extracted_t and task.deadline:
+                # User changed only the date: preserve the task's existing deadline time
+                existing_time_str = task.deadline.strftime("%H:%M")
+                dt = _safe_parse_dt(f"{date_str} {existing_time_str}") or dt
             if dt:
                 task.deadline = dt
+                # Also keep any linked TimelineEvent synchronized
+                try:
+                    stmt_te = select(TimelineEvent).where(TimelineEvent.related_task_id == task.id)
+                    linked_te = (await db.execute(stmt_te)).scalars().first()
+                    if linked_te:
+                        linked_te.start_time = dt
+                except Exception:
+                    pass
         if "reminder_minutes" in entities:
             task.reminder_minutes = max(0, int(entities["reminder_minutes"]))
         if dt or "reminder_minutes" in entities:

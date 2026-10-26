@@ -341,6 +341,41 @@ def resolve_date_from_text(message: str, today: str | None = None) -> str | None
     return None
 
 
+def resolve_time_from_text(message: str) -> str | None:
+    """Deterministically resolve a time mentioned in the message.
+    Handles '4:00 PM', '4:00 p.m.', '4pm', 'at 4', 'by 4:00 PM', '16:00', '4:30 pm', etc.
+    Returns 'HH:MM' 24-hour string or None.
+    """
+    text = (message or "").strip().lower()
+    # 1. 12-hour clock with am/pm or a.m./p.m.: 4:00 pm, 4:00 p.m., 4pm, 4 pm, 11:30 am
+    tm = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)\b", text, re.IGNORECASE)
+    if tm:
+        hr = int(tm.group(1))
+        mn = int(tm.group(2) or 0)
+        sfx = tm.group(3).lower().replace(".", "")
+        if sfx == "pm" and hr != 12:
+            hr += 12
+        elif sfx == "am" and hr == 12:
+            hr = 0
+        return f"{hr:02d}:{mn:02d}"
+
+    # 2. "at 4", "by 4", "at 4:30", "by 4:30"
+    tm2 = re.search(r"\b(?:at|by|before)\s+(\d{1,2})(?::(\d{2}))?\b", text, re.IGNORECASE)
+    if tm2:
+        hr = int(tm2.group(1))
+        mn = int(tm2.group(2) or 0)
+        if 1 <= hr <= 7:
+            hr += 12  # Afternoon/evening default in task context (e.g. by 4 PM)
+        return f"{hr:02d}:{mn:02d}"
+
+    # 3. 24-hour time "16:00"
+    tm3 = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", text)
+    if tm3:
+        return f"{int(tm3.group(1)):02d}:{int(tm3.group(2)):02d}"
+
+    return None
+
+
 async def process(message: str, user_id: str, db: AsyncSession) -> dict | None:
     """Understand a task message and act through `_process_task`.
 
@@ -381,6 +416,11 @@ async def process(message: str, user_id: str, db: AsyncSession) -> dict | None:
             )
             decision["new_date"] = detected_date
 
+        # 3. Deterministic time extraction
+        detected_time = resolve_time_from_text(message)
+        if detected_time:
+            decision["time"] = detected_time
+
         if intent == "ASK":
             return {"intent": "ASK", "handled": False,
                     "reason": "read path answers task questions"}
@@ -390,8 +430,10 @@ async def process(message: str, user_id: str, db: AsyncSession) -> dict | None:
                 return None
             from core.services.domain_services import _process_task
             entities = {"name": title}
-            if decision["new_date"]:
+            if decision.get("new_date"):
                 entities["date"] = decision["new_date"]
+            if decision.get("time"):
+                entities["time"] = decision["time"]
             res = await _process_task("create", entities, user_id, db, True)
             # `_process_task` only stages the row (the caller owns the commit),
             # so without this the task was reported as created but never saved.
@@ -414,8 +456,10 @@ async def process(message: str, user_id: str, db: AsyncSession) -> dict | None:
 
         from core.services.domain_services import _process_task
         entities: dict = {"name": target.title}
-        if decision["new_date"]:
+        if decision.get("new_date"):
             entities["date"] = decision["new_date"]
+        if decision.get("time"):
+            entities["time"] = decision["time"]
         res = await _process_task("update", entities, user_id, db, True)
         # Commit the edit before recounting (see the CREATE branch above).
         await db.commit()
@@ -426,7 +470,8 @@ async def process(message: str, user_id: str, db: AsyncSession) -> dict | None:
             "intent": "UPDATE",
             "handled": True,
             "title": target.title,
-            "new_date": decision["new_date"],
+            "new_date": decision.get("new_date"),
+            "time": decision.get("time"),
             "result": res.get("message"),
             "duplicate_created": len(after) > len(tasks),
         }
